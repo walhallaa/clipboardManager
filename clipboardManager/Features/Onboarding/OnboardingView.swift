@@ -102,12 +102,8 @@ struct OnboardingView: View {
                         numbered(3, "Turn its switch on")
                     }
                     Spacer(minLength: 0)
-                    Image(nsImage: NSApp.applicationIconImage)
-                        .resizable()
+                    DraggableAppIcon()
                         .frame(width: 64, height: 64)
-                        .draggable(Bundle.main.bundleURL)
-                        .help("Drag into the Full Disk Access list")
-                        .accessibilityLabel("Mahmut app icon. Drag into the Full Disk Access list.")
                 }
                 .padding(16)
                 .background(.primary.opacity(0.05), in: .rect(cornerRadius: 14))

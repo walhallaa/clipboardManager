@@ -170,11 +170,10 @@ struct SettingsFeature {
                 return .none
 
             case .requestAccessibility:
+                // No system prompt: it shows only once and can't fix a stale entry.
+                // The guide's drag in works in every case.
                 return .run { send in
-                    paste.requestAccessibility()
-                    try await clock.sleep(for: .milliseconds(500))
-                    // The system prompt appears only once; after that, go straight to the switch.
-                    if !paste.isAccessibilityTrusted() { await workspace.openAccessibilitySettings() }
+                    await workspace.openAccessibilitySettings()
                     await send(.refresh)
                 }
 

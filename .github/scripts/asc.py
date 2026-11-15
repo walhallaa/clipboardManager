@@ -4,6 +4,7 @@
 usage: asc.py latest-build  <bundle-id> [marketing-version]   highest build number across all versions unless scoped (0 if none)
        asc.py version-state <bundle-id> <marketing-version>   store state, or NONE if the version doesn't exist yet
        asc.py latest-upload <bundle-id>                       "<marketing-version> <build>" of the most recently uploaded build
+       asc.py withdraw-pending <bundle-id> <marketing-version>
        asc.py set-release-notes <bundle-id> <marketing-version> <notes-directory>
                                                              write fastlane/release_notes into every language's "What's New"
        asc.py wait-processed <bundle-id> <marketing-version> <build> [timeout-minutes]
@@ -197,6 +198,53 @@ def ensure_version(app: str, version: str, bearer: str) -> str:
     return created["data"]["id"]
 
 
+# Review submissions that still hold a version, so a newer one can't be made or submitted.
+PENDING_SUBMISSION_STATES = {"READY_FOR_REVIEW", "WAITING_FOR_REVIEW", "IN_REVIEW", "UNRESOLVED_ISSUES"}
+
+
+def withdraw_pending(bundle_id: str, version: str, timeout_minutes: str = "10") -> None:
+    """Pulls an older version out of review so `version` can take its place.
+
+    Only one version can be in review. Submitting a newer build means it replaces
+    the waiting one; the withdrawn version becomes editable and `ensure_version`
+    renames it. A submission already holding `version` itself is left alone.
+    """
+    bearer = token()
+    app = app_id(bundle_id, bearer)
+    if app is None:
+        sys.exit(f"No app with bundle ID {bundle_id} in App Store Connect")
+    submissions = get(
+        f"apps/{app}/reviewSubmissions", bearer,
+        **{"filter[platform]": "MAC_OS", "include": "appStoreVersionForReview", "limit": "50"},
+    )
+    versions = {item["id"]: item["attributes"].get("versionString")
+                for item in submissions.get("included", []) if item["type"] == "appStoreVersions"}
+    withdrawn = []
+    for submission in submissions["data"]:
+        if submission["attributes"].get("state") not in PENDING_SUBMISSION_STATES:
+            continue
+        held = (submission.get("relationships", {}).get("appStoreVersionForReview", {}).get("data") or {}).get("id")
+        if versions.get(held) == version:
+            continue
+        patch(f"reviewSubmissions/{submission['id']}", bearer, {
+            "data": {"type": "reviewSubmissions", "id": submission["id"], "attributes": {"canceled": True}},
+        })
+        print(f"Withdrew {versions.get(held) or 'a version'} from review to make way for {version}")
+        withdrawn.append(submission["id"])
+    deadline = time.time() + float(timeout_minutes) * 60
+    while withdrawn:
+        bearer = token()
+        withdrawn = [
+            sid for sid in withdrawn
+            if get(f"reviewSubmissions/{sid}", bearer)["data"]["attributes"].get("state") not in ("CANCELED", "COMPLETE")
+        ]
+        if not withdrawn:
+            break
+        if time.time() > deadline:
+            sys.exit("Timed out waiting for the withdrawn review submission to cancel")
+        time.sleep(15)
+
+
 def set_release_notes(bundle_id: str, version: str, directory: str) -> None:
     """App Store review refuses a version without "What's New" in every language it has."""
     notes = release_notes.load(directory)
@@ -315,6 +363,8 @@ def main() -> None:
         print(version_state(*args))
     elif command == "latest-upload":
         print(latest_upload(*args))
+    elif command == "withdraw-pending":
+        withdraw_pending(*args)
     elif command == "set-release-notes":
         set_release_notes(*args)
     elif command == "wait-processed":

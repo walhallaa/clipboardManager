@@ -117,6 +117,43 @@ class SetReleaseNotesTests(unittest.TestCase):
         self.assertEqual(rename.args[2]["data"]["attributes"], {"versionString": "3.4.0"})
 
 
+class WithdrawPendingTests(unittest.TestCase):
+    def setUp(self):
+        patch.object(asc, "token", return_value="token").start()
+        patch.object(asc, "app_id", return_value="app-id").start()
+        patch.object(asc.time, "sleep").start()
+        self.get = patch.object(asc, "get").start()
+        self.patch = patch.object(asc, "patch").start()
+        self.addCleanup(patch.stopall)
+
+    @staticmethod
+    def submissions(*entries):
+        return {
+            "data": [
+                {"id": sid, "attributes": {"state": state},
+                 "relationships": {"appStoreVersionForReview": {"data": {"type": "appStoreVersions", "id": f"v-{sid}"}}}}
+                for sid, state, _ in entries
+            ],
+            "included": [{"type": "appStoreVersions", "id": f"v-{sid}", "attributes": {"versionString": v}} for sid, _, v in entries],
+        }
+
+    def test_older_waiting_version_is_canceled_and_awaited(self):
+        self.get.side_effect = [
+            self.submissions(("s1", "WAITING_FOR_REVIEW", "3.4.0"), ("s0", "COMPLETE", "3.3.0")),
+            {"data": {"attributes": {"state": "CANCELING"}}},
+            {"data": {"attributes": {"state": "CANCELED"}}},
+        ]
+        asc.withdraw_pending("com.example.app", "3.4.1")
+        self.assertEqual(self.patch.call_count, 1)
+        self.assertEqual(self.patch.call_args.args[0], "reviewSubmissions/s1")
+        self.assertEqual(self.patch.call_args.args[2]["data"]["attributes"], {"canceled": True})
+
+    def test_same_version_and_finished_submissions_are_left_alone(self):
+        self.get.side_effect = [self.submissions(("s1", "WAITING_FOR_REVIEW", "3.4.1"), ("s0", "COMPLETE", "3.3.0"))]
+        asc.withdraw_pending("com.example.app", "3.4.1")
+        self.patch.assert_not_called()
+
+
 class LatestUploadTests(unittest.TestCase):
     def setUp(self):
         patch.object(asc, "token", return_value="token").start()

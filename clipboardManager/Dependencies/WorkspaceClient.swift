@@ -6,6 +6,8 @@
 //
 
 import AppKit
+import ApplicationServices
+import SQLite3
 import ComposableArchitecture
 
 struct WorkspaceClient: Sendable {
@@ -22,6 +24,31 @@ struct WorkspaceClient: Sendable {
     var terminate: @Sendable () async -> Void
 }
 
+/// Whether Full Disk Access is on. The system's privacy database opens only
+/// with it, so a failed open means no. A successful one isn't the whole answer:
+/// access lasts until the app quits even after the switch is turned off, so
+/// read the switch itself from that database.
+@Sendable private func fullDiskAccessGranted() -> Bool {
+    let path = "/Library/Application Support/com.apple.TCC/TCC.db"
+    let fd = Darwin.open(path, O_RDONLY)
+    guard fd >= 0 else { return false }
+    close(fd)
+    var db: OpaquePointer?
+    defer { sqlite3_close(db) }
+    guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return true }
+    var statement: OpaquePointer?
+    defer { sqlite3_finalize(statement) }
+    let query = "SELECT auth_value FROM access WHERE service = 'kTCCServiceSystemPolicyAllFiles' AND client = ?"
+    guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK,
+          let bundleID = Bundle.main.bundleIdentifier
+    else { return true }
+    let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    sqlite3_bind_text(statement, 1, bundleID, -1, transient)
+    // No row: never added, or removed from the list. 2 is "allowed".
+    guard sqlite3_step(statement) == SQLITE_ROW else { return false }
+    return sqlite3_column_int(statement, 0) == 2
+}
+
 extension WorkspaceClient: DependencyKey {
     static let liveValue = WorkspaceClient(
         revealInFinder: { url in
@@ -31,10 +58,8 @@ extension WorkspaceClient: DependencyKey {
             await MainActor.run { _ = NSWorkspace.shared.open(url) }
         },
         openAccessibilitySettings: {
-            await MainActor.run {
-                let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
-                _ = NSWorkspace.shared.open(url)
-            }
+            // The pane plus a card under it with Mahmut's icon to drag in.
+            await MainActor.run { PermissionGuide.shared.show(.accessibility, isGranted: { AXIsProcessTrusted() }) }
         },
         openAccessibilityDisplaySettings: {
             await MainActor.run {
@@ -45,17 +70,9 @@ extension WorkspaceClient: DependencyKey {
             }
         },
         openFullDiskAccessSettings: {
-            await MainActor.run {
-                let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
-                _ = NSWorkspace.shared.open(url)
-            }
+            await MainActor.run { PermissionGuide.shared.show(.fullDiskAccess, isGranted: fullDiskAccessGranted) }
         },
-        hasFullDiskAccess: {
-            let fd = Darwin.open("/Library/Application Support/com.apple.TCC/TCC.db", O_RDONLY)
-            guard fd >= 0 else { return false }
-            close(fd)
-            return true
-        },
+        hasFullDiskAccess: { fullDiskAccessGranted() },
         haptic: { pattern in
             await MainActor.run { NSHapticFeedbackManager.defaultPerformer.perform(pattern, performanceTime: .now) }
         },

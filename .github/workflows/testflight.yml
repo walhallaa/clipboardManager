@@ -212,6 +212,10 @@ jobs:
       - name: Wait for App Store Connect to process the build
         run: .github/scripts/asc.py wait-processed "$BUNDLE_ID" "$VERSION" "$BUILD"
 
+      - name: Withdraw an older version still waiting for review
+        # Only one version can be in review; this approved submission replaces it.
+        run: .github/scripts/asc.py withdraw-pending "$BUNDLE_ID" "$VERSION"
+
       - name: Send release notes to App Store Connect
         run: |
           python3 .github/scripts/release_notes.py check
