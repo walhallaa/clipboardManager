@@ -90,11 +90,31 @@ class SetReleaseNotesTests(unittest.TestCase):
             "appStoreVersionLocalizations/loc-tr-TR": "Her sey daha hizli.",
         })
 
-    def test_missing_version_stops_before_writing(self):
-        self.get.side_effect = [{"data": []}]
-        with self.assertRaisesRegex(SystemExit, "doesn't exist"):
-            asc.set_release_notes("com.example.app", "9.9.9", "dir")
-        self.patch.assert_not_called()
+    def test_missing_version_is_created(self):
+        post = patch.object(asc, "post", return_value={"data": {"id": "new-id"}}).start()
+        self.get.side_effect = [
+            {"data": []},
+            {"data": [{"id": "old", "attributes": {"versionString": "3.3.0", "appVersionState": "READY_FOR_DISTRIBUTION"}}]},
+            {"data": [{"id": "loc-en-US", "attributes": {"locale": "en-US"}}]},
+        ]
+        asc.set_release_notes("com.example.app", "3.4.0", "dir")
+        body = post.call_args.args[2]["data"]
+        self.assertEqual(body["attributes"], {"platform": "MAC_OS", "versionString": "3.4.0"})
+        self.assertEqual(self.get.call_args.args[0], "appStoreVersions/new-id/appStoreVersionLocalizations")
+        self.assertEqual(self.sent(), {"appStoreVersionLocalizations/loc-en-US": "Faster, US."})
+
+    def test_open_version_is_renamed_not_duplicated(self):
+        post = patch.object(asc, "post").start()
+        self.get.side_effect = [
+            {"data": []},
+            {"data": [{"id": "open", "attributes": {"versionString": "3.3.0", "appVersionState": "PREPARE_FOR_SUBMISSION"}}]},
+            {"data": []},
+        ]
+        asc.set_release_notes("com.example.app", "3.4.0", "dir")
+        post.assert_not_called()
+        rename = self.patch.call_args_list[0]
+        self.assertEqual(rename.args[0], "appStoreVersions/open")
+        self.assertEqual(rename.args[2]["data"]["attributes"], {"versionString": "3.4.0"})
 
 
 class LatestUploadTests(unittest.TestCase):

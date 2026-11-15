@@ -160,6 +160,43 @@ def latest_upload(bundle_id: str) -> str:
     return f'{page["included"][0]["attributes"]["version"]} {page["data"][0]["attributes"]["version"]}'
 
 
+# States in which a version can still be edited; App Store Connect allows only one at a time.
+EDITABLE_STATES = {"PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED", "METADATA_REJECTED", "INVALID_BINARY"}
+
+
+def ensure_version(app: str, version: str, bearer: str) -> str:
+    """The id of the App Store version `version`, made if it doesn't exist yet.
+
+    A fresh upload only creates a TestFlight version, not an App Store one. If an
+    unsubmitted version is still open it is renamed, since only one can be edited.
+    """
+    found = get(
+        f"apps/{app}/appStoreVersions", bearer,
+        **{"filter[versionString]": version, "filter[platform]": "MAC_OS"},
+    )["data"]
+    if found:
+        return found[0]["id"]
+    versions = get(f"apps/{app}/appStoreVersions", bearer, **{"filter[platform]": "MAC_OS", "limit": "200"})["data"]
+    for candidate in versions:
+        attributes = candidate["attributes"]
+        state = attributes.get("appVersionState") or attributes.get("appStoreState")
+        if state in EDITABLE_STATES:
+            patch(f"appStoreVersions/{candidate['id']}", bearer, {
+                "data": {"type": "appStoreVersions", "id": candidate["id"], "attributes": {"versionString": version}},
+            })
+            print(f"Renamed open version {attributes.get('versionString')} to {version}")
+            return candidate["id"]
+    created = post("appStoreVersions", bearer, {
+        "data": {
+            "type": "appStoreVersions",
+            "attributes": {"platform": "MAC_OS", "versionString": version},
+            "relationships": {"app": {"data": {"type": "apps", "id": app}}},
+        },
+    })
+    print(f"Created App Store version {version}")
+    return created["data"]["id"]
+
+
 def set_release_notes(bundle_id: str, version: str, directory: str) -> None:
     """App Store review refuses a version without "What's New" in every language it has."""
     notes = release_notes.load(directory)
@@ -167,14 +204,9 @@ def set_release_notes(bundle_id: str, version: str, directory: str) -> None:
     app = app_id(bundle_id, bearer)
     if app is None:
         sys.exit(f"No app with bundle ID {bundle_id} in App Store Connect")
-    versions = get(
-        f"apps/{app}/appStoreVersions", bearer,
-        **{"filter[versionString]": version, "filter[platform]": "MAC_OS"},
-    )["data"]
-    if not versions:
-        sys.exit(f"Version {version} doesn't exist in App Store Connect yet")
+    version_id = ensure_version(app, version, bearer)
     localizations = get(
-        f"appStoreVersions/{versions[0]['id']}/appStoreVersionLocalizations", bearer, limit="200",
+        f"appStoreVersions/{version_id}/appStoreVersionLocalizations", bearer, limit="200",
     )["data"]
     for localization in localizations:
         locale = localization["attributes"]["locale"]
