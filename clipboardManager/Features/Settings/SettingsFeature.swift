@@ -23,6 +23,7 @@ struct SettingsFeature {
         @Shared(.recordSensitive) var recordSensitive
         @Shared(.recognizeImageText) var recognizeImageText
         @Shared(.fetchLinkTitles) var fetchLinkTitles
+        @Shared(.groupMultiCopies) var groupMultiCopies
         @Shared(.dragMode) var dragMode
         @Shared(.showShortcutHints) var showShortcutHints
         @Shared(.capturePaused) var capturePaused

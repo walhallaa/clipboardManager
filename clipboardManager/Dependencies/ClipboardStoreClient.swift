@@ -25,6 +25,11 @@ struct ClipboardStoreClient: Sendable {
     var renameFolder: @Sendable (UUID, String) async throws -> Void
     var deleteFolder: @Sendable (UUID, FolderDeletion) async throws -> Void
     var moveItem: @Sendable (UUID, UUID?) async throws -> Void
+    /// A new group from copies of these items, in this order, saved into the
+    /// folder (History when nil). Originals stay.
+    var merge: @Sendable ([UUID], UUID?) async throws -> IngestResult
+    /// Each member of a group as an item of its own. The group stays.
+    var split: @Sendable (UUID) async throws -> [IngestResult]
     var storageFootprint: @Sendable () async -> Int64
     var imageURL: @Sendable (String) -> URL
     var thumbnailURL: @Sendable (String) -> URL
@@ -49,6 +54,8 @@ struct ClipboardStoreClient: Sendable {
             renameFolder: { try await store.renameFolder(id: $0, to: $1) },
             deleteFolder: { try await store.deleteFolder(id: $0, strategy: $1) },
             moveItem: { try await store.moveItem(id: $0, toFolder: $1) },
+            merge: { try await store.merge(ids: $0, folderID: $1) },
+            split: { try await store.split(id: $0) },
             storageFootprint: { await store.storageFootprint() },
             imageURL: { store.blobs.imageURL(for: $0) },
             thumbnailURL: { store.blobs.thumbnailURL(for: $0) }

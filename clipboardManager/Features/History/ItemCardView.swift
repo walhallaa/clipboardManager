@@ -28,14 +28,27 @@ struct ItemCardView: View {
         var moveToFolder: @MainActor (UUID?) -> Void
         var newFolder: @MainActor () -> Void
         var openPrivacySettings: @MainActor () -> Void
+        /// ⌘-click: add to or take out of the multi-selection.
+        var toggleMark: @MainActor () -> Void = {}
+        /// ⇧-click: select the range up to this card.
+        var extendMark: @MainActor () -> Void = {}
+        var mergeMarked: @MainActor () -> Void = {}
+        var pasteMarked: @MainActor () -> Void = {}
+        var deleteMarked: @MainActor () -> Void = {}
+        var split: @MainActor () -> Void = {}
         var payload: @Sendable () async -> ClipboardPayload?
         var thumbnailURL: URL?
         var iconURL: URL?
+        var thumbnailResolver: (String) -> URL? = { _ in nil }
     }
 
     let item: ClipboardItem
     let index: Int
     let isSelected: Bool
+    /// Part of the multi-selection.
+    var isMarked = false
+    /// How many cards are in the multi-selection right now.
+    var markedCount = 0
     let isFlashing: Bool
     let isRecent: Bool
     let showShortcutHint: Bool
@@ -61,7 +74,7 @@ struct ItemCardView: View {
 
     private var glassTint: Color? {
         // The moving ring carries selection; a heavy tint under it only washed it out.
-        if isSelected { return .accentColor.opacity(0.16) }
+        if isSelected || isMarked { return .accentColor.opacity(0.16) }
         if item.isSensitive { return .red.opacity(isHovered ? 0.22 : 0.16) }
         return isHovered ? .white.opacity(0.12) : nil
     }
@@ -69,7 +82,7 @@ struct ItemCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
-            ItemPreviewView(item: item, thumbnailURL: actions.thumbnailURL, iconURL: actions.iconURL, highlight: highlight, sensitiveLifetime: sensitiveLifetime)
+            ItemPreviewView(item: item, thumbnailURL: actions.thumbnailURL, iconURL: actions.iconURL, thumbnailResolver: actions.thumbnailResolver, highlight: highlight, sensitiveLifetime: sensitiveLifetime)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             footer
         }
@@ -85,6 +98,7 @@ struct ItemCardView: View {
                 shape.strokeBorder(Color.primary, lineWidth: 3)
             }
         }
+        .overlay { markOverlay }
         .overlay { shape.fill(.black.opacity(isPressed ? 0.08 : 0)).allowsHitTesting(false) }
         .overlay { recentGlow }
         .overlay { flashOverlay }
@@ -101,6 +115,12 @@ struct ItemCardView: View {
                     DragPreviewRenderer.image(for: item, thumbnailURL: thumbnailURL)
                 },
                 onTap: actions.tap,
+                onModifiedTap: { modifier in
+                    switch modifier {
+                    case .toggle: actions.toggleMark()
+                    case .extend: actions.extendMark()
+                    }
+                },
                 onControl: handleControl,
                 onHover: { isHovered = $0 },
                 onPress: { isPressed = $0 },
@@ -115,6 +135,7 @@ struct ItemCardView: View {
         .animation(.easeOut(duration: 0.12), value: isPressed)
         .animation(.easeOut(duration: 0.18), value: isHovered)
         .animation(.easeOut(duration: 0.35), value: isRecent)
+        .animation(.spring(duration: 0.25, bounce: 0.3), value: isMarked)
         .anchorPreference(key: CardAnchorKey.self, value: .bounds) { [item.id: $0] }
         .onAppear {
             if reduceMotion || !staggered {
@@ -132,7 +153,7 @@ struct ItemCardView: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(folderBadge.map { "\(item.accessibilityLabel), in folder \($0.name)" } ?? item.accessibilityLabel)
         .accessibilityHint(item.accessibilityHint)
-        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAddTraits(isSelected || isMarked ? [.isButton, .isSelected] : .isButton)
         .accessibilityActions { accessibilityActions }
     }
 
@@ -141,6 +162,15 @@ struct ItemCardView: View {
     /// voice or with a switch, and ⌘⌫ is not a gesture at all.
     @ViewBuilder
     private var accessibilityActions: some View {
+        if isMarked, markedCount > 1 {
+            Button("Paste \(markedCount) selected items together") { actions.pasteMarked() }
+            Button("Merge \(markedCount) selected items into a group") { actions.mergeMarked() }
+            Button("Delete \(markedCount) selected items") { actions.deleteMarked() }
+        }
+        Button(isMarked ? "Deselect" : "Select for merging") { actions.toggleMark() }
+        if item.isGroup {
+            Button("Split into \(item.members.count) items") { actions.split() }
+        }
         Button("Paste") { actions.tap() }
         Button("Copy without pasting") { actions.copyOnly() }
         Button("Quick Look") { actions.preview() }
@@ -174,6 +204,26 @@ struct ItemCardView: View {
     }
 
     // MARK: - Pieces
+
+    /// The multi-selection: an accent outline, and the type badge turns into a
+    /// check mark (same 20pt spot, so nothing moves).
+    @ViewBuilder
+    private var markOverlay: some View {
+        if isMarked {
+            ZStack(alignment: .topLeading) {
+                shape.strokeBorder(Color.accentColor, lineWidth: 2)
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .heavy))
+                    .foregroundStyle(.white)
+                    .frame(width: 20, height: 20)
+                    .background(Color.accentColor, in: .rect(cornerRadius: 6))
+                    .padding(PanelMetrics.cardPadding)
+                    .transition(.scale(scale: 0.5).combined(with: .opacity))
+            }
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        }
+    }
 
     private var header: some View {
         HStack(spacing: 7) {
@@ -245,6 +295,10 @@ struct ItemCardView: View {
             guard item.isFileAvailable else { return "Missing" }
             let folder = item.parentFolderPath.map { ($0 as NSString).lastPathComponent }
             return [folder, Formatting.bytes(item.byteCount)].compactMap { $0 }.joined(separator: " · ")
+        case .group:
+            // Sizes only mean something for pictures and files.
+            let weighty = item.members.contains { $0.kind == .image || $0.kind.isFileBacked }
+            return weighty && item.byteCount > 0 ? Formatting.bytes(item.byteCount) : nil
         }
     }
 
@@ -314,9 +368,17 @@ struct ItemCardView: View {
     }
 
     private func contextMenuEntries() -> [ContextMenuEntry] {
-        var entries: [ContextMenuEntry] = [
-            .item(title: "Paste\t↩", symbol: "arrow.down.doc", action: actions.tap),
-        ]
+        var entries: [ContextMenuEntry] = []
+        if isMarked, markedCount > 1 {
+            // Right-clicking into a multi-selection acts on all of it first.
+            entries += [
+                .item(title: "Paste \(markedCount) Items Together\t↩", symbol: "arrow.down.doc.fill", action: actions.pasteMarked),
+                .item(title: "Merge \(markedCount) Items into a Group\t⌘M", symbol: "square.stack.fill", action: actions.mergeMarked),
+                .item(title: "Delete \(markedCount) Items\t⌫", symbol: "trash", isDestructive: true, action: actions.deleteMarked),
+                .separator,
+            ]
+        }
+        entries.append(.item(title: "Paste\t↩", symbol: "arrow.down.doc", action: actions.tap))
         if item.kind == .text || item.kind == .url {
             entries.append(.submenu(
                 title: "Paste As\t⌘T",
@@ -339,6 +401,14 @@ struct ItemCardView: View {
         }
         entries.append(.item(title: item.isSensitive ? "Quick Look (masked)\tspace" : "Quick Look\tspace", symbol: "eye", action: actions.preview))
         entries.append(.item(title: item.isPinned ? "Unpin\t⌘P" : "Pin\t⌘P", symbol: item.isPinned ? "pin.slash" : "pin", action: actions.togglePin))
+        entries.append(.item(
+            title: isMarked ? "Deselect\t⌘-click" : "Select to Merge\t⌘-click",
+            symbol: isMarked ? "checkmark.circle.fill" : "checkmark.circle",
+            action: actions.toggleMark
+        ))
+        if item.isGroup {
+            entries.append(.item(title: "Split into \(item.members.count) Items\t⇧⌘M", symbol: "square.stack.3d.down.right", action: actions.split))
+        }
         if !item.smartActions.isEmpty {
             entries.append(.separator)
             for action in item.smartActions {
@@ -360,6 +430,11 @@ struct ItemCardView: View {
         entries.append(.submenu(title: item.folderID == nil ? "Add to Folder\t⌘S" : "Move to Folder\t⌘S", symbol: "folder", entries: folderMenuEntries()))
         entries.append(.separator)
         switch item.kind {
+        case .group:
+            if item.members.contains(where: { $0.kind != .text && $0.kind != .color }) {
+                entries.append(.item(title: "Open All\t⌘O", symbol: "arrow.up.forward.app", action: actions.open))
+                entries.append(.separator)
+            }
         case .file, .video, .image:
             entries.append(.item(title: "Show in Finder\t⇧⌘R", symbol: "folder", action: actions.reveal))
             entries.append(.item(title: "Open\t⌘O", symbol: "arrow.up.forward.app", action: actions.open))

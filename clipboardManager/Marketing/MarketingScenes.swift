@@ -180,7 +180,40 @@ struct MarketingScenes {
                             filePath: "/Users/you/Documents/Launch plan.pdf", thumbnailPath: "pdf.png"),
              ClipboardPayload(kind: .file)),
         ]
+        let shot = { s.item(.image, "", app: s.finder, minutesAgo: 5, byteCount: 420_000, imagePath: "screenshot-full.png", thumbnailPath: "screenshot.png", pixelSize: PixelSize(width: 1600, height: 1000)) }
+        let pdf = { (name: String) in s.item(.file, name, app: s.finder, minutesAgo: 5, byteCount: 1_200_000, fileName: name, filePath: "/Users/you/Documents/\(name)", thumbnailPath: "pdf.png") }
+        let groups: [(String, ClipboardItem)] = [
+            ("group-images", s.group([shot(), shot(), shot(), shot(), shot(), shot()], app: s.finder, minutesAgo: 1)),
+            ("group-files", s.group([pdf("Launch plan.pdf"), pdf("Budget 2027.pdf")], app: s.finder, minutesAgo: 2)),
+            ("group-mixed", s.group([
+                pdf("Launch plan.pdf"),
+                s.item(.text, "Ship the Liquid Glass panel by Oct 14, then polish the onboarding.", app: s.notes, minutesAgo: 3),
+                shot(),
+                s.item(.color, "#5E5CE6", app: s.figma, minutesAgo: 3),
+            ], app: s.notes, minutesAgo: 3)),
+            ("group-three", s.group([shot(), pdf("Budget 2027.pdf"), s.item(.url, "https://example.com/article", app: s.safari, minutesAgo: 4, linkTitle: "An article")], app: s.safari, minutesAgo: 4)),
+        ]
+        let groupStrip = groups.map(\.1) + cases.prefix(3).map(\.1)
+        var marking = baseState(items: groupStrip)
+        marking.markedIDs = Set(groupStrip.prefix(3).map(\.id))
+        marking.selectedID = groupStrip[2].id
         var stills: [MarketingRenderer.Still] = [
+            .init(name: "groups-strip", size: size, scale: 2, view: scene(size: size, caption: nil) {
+                panel(baseState(items: groupStrip), width: width, height: PanelMetrics.height)
+            }),
+            .init(name: "groups-marking", size: size, scale: 2, view: scene(size: size, caption: nil) {
+                panel(marking, width: width, height: PanelMetrics.height)
+            }),
+        ]
+        for (name, group) in groups {
+            var state = baseState(items: [group] + cases.prefix(3).map(\.1))
+            state.previewID = group.id
+            state.previewPayload = ClipboardPayload(kind: .group)
+            stills.append(.init(name: name, size: size, scale: 2, view: scene(size: size, caption: nil) {
+                panel(state, width: width, height: PanelMetrics.expandedHeight)
+            }))
+        }
+        stills += [
             .init(name: "00-panel", size: size, scale: 2, view: scene(size: size, caption: nil) {
                 panel(baseState(items: cases.map(\.1)), width: width, height: PanelMetrics.height)
             }),
@@ -407,6 +440,15 @@ private struct SampleContent {
             codeLanguage: kind == .text && sensitivity == nil ? CodeLanguage.detect(preview) : nil,
             smartActions: kind == .text && sensitivity == nil && CodeLanguage.detect(preview) == nil ? SmartDetector.actions(for: preview) : []
         )
+    }
+
+    func group(_ members: [ClipboardItem], app: SourceApp, minutesAgo: Double) -> ClipboardItem {
+        var group = item(.group, members.map(\.displayTitle).joined(separator: " · "), app: app, minutesAgo: minutesAgo,
+                         byteCount: members.reduce(0) { $0 + $1.byteCount })
+        group.members = members
+        let kinds = Set(members.map(\.kind))
+        group.memberKind = kinds.count == 1 ? kinds.first : nil
+        return group
     }
 
     let safari = SourceApp(name: "Safari", bundleID: "com.apple.Safari")

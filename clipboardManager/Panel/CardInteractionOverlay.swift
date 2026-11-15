@@ -19,6 +19,11 @@ indirect enum ContextMenuEntry {
     case separator
 }
 
+/// A click with a selection modifier held: ⌘ adds or removes one card, ⇧ the range.
+enum CardTapModifier: Sendable {
+    case toggle, extend
+}
+
 /// The four hover controls drawn by SwiftUI in a card's top-trailing corner.
 enum CardControl: CaseIterable, Sendable {
     case preview, folder, pin, delete
@@ -36,6 +41,7 @@ struct CardInteractionOverlay: NSViewRepresentable {
     var payloadProvider: @Sendable () async -> ClipboardPayload?
     var dragPreview: @MainActor () -> NSImage?
     var onTap: @MainActor () -> Void
+    var onModifiedTap: @MainActor (CardTapModifier) -> Void = { _ in }
     var onControl: @MainActor (CardControl) -> Void
     var onHover: @MainActor (Bool) -> Void
     var onPress: @MainActor (Bool) -> Void
@@ -60,6 +66,7 @@ struct CardInteractionOverlay: NSViewRepresentable {
         view.payloadProvider = payloadProvider
         view.dragPreviewProvider = dragPreview
         view.onTap = onTap
+        view.onModifiedTap = onModifiedTap
         view.onControl = onControl
         view.onHover = onHover
         view.onPress = onPress
@@ -77,6 +84,7 @@ final class CardInteractionView: NSView, NSDraggingSource, NSFilePromiseProvider
     var payloadProvider: (@Sendable () async -> ClipboardPayload?)?
     var dragPreviewProvider: (() -> NSImage?)?
     var onTap: (() -> Void)?
+    var onModifiedTap: ((CardTapModifier) -> Void)?
     var onControl: ((CardControl) -> Void)?
     var onHover: ((Bool) -> Void)?
     var onPress: ((Bool) -> Void)?
@@ -174,7 +182,14 @@ final class CardInteractionView: NSView, NSDraggingSource, NSFilePromiseProvider
             return
         }
         guard mouseDownControl == nil else { return }
-        onTap?()
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags.contains(.command) {
+            onModifiedTap?(.toggle)
+        } else if flags.contains(.shift) {
+            onModifiedTap?(.extend)
+        } else {
+            onTap?()
+        }
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -217,54 +232,81 @@ final class CardInteractionView: NSView, NSDraggingSource, NSFilePromiseProvider
     }
 
     private func beginDrag(with event: NSEvent) {
-        guard let item, let writer = makeWriter(for: item) else { return }
-        let draggingItem = NSDraggingItem(pasteboardWriter: writer)
+        guard let item else { return }
+        let writers = makeWriters(for: item)
+        guard !writers.isEmpty else { return }
         let location = convert(event.locationInWindow, from: nil)
-        if let preview = dragPreviewProvider?() {
-            let size = preview.size
-            let frame = NSRect(
-                x: location.x - size.width / 2,
-                y: location.y - size.height / 2,
-                width: size.width,
-                height: size.height
+        let preview = dragPreviewProvider?()
+        let frame = preview.map { preview in
+            NSRect(
+                x: location.x - preview.size.width / 2,
+                y: location.y - preview.size.height / 2,
+                width: preview.size.width,
+                height: preview.size.height
             )
-            draggingItem.setDraggingFrame(frame, contents: preview)
-        } else {
-            draggingItem.setDraggingFrame(bounds, contents: nil)
+        } ?? bounds
+        // A group drags as one item per member; the preview travels with the first.
+        let draggingItems = writers.enumerated().map { index, writer in
+            let draggingItem = NSDraggingItem(pasteboardWriter: writer)
+            draggingItem.setDraggingFrame(frame, contents: index == 0 ? preview : nil)
+            return draggingItem
         }
-        let session = beginDraggingSession(with: [draggingItem], event: event, source: self)
+        let session = beginDraggingSession(with: draggingItems, event: event, source: self)
         session.animatesToStartingPositionsOnCancelOrFail = true
     }
 
     /// Builds the pasteboard writer synchronously. Payloads come from a background
     /// context that never touches the main thread, so a short bounded wait is safe.
-    private func makeWriter(for item: ClipboardItem) -> (any NSPasteboardWriting)? {
+    private func makeWriters(for item: ClipboardItem) -> [any NSPasteboardWriting] {
         let payload = fetchPayloadBlocking()
-        switch item.kind {
+        guard item.kind == .group else {
+            return makeWriter(kind: item.kind, payload: payload, fallbackText: item.preview, timestamp: item.timestamp).map { [$0] } ?? []
+        }
+        guard let payload else { return [] }
+        if payload.members.allSatisfy({ [.text, .url, .color].contains($0.kind) }) {
+            // Same as pasting: text fields only read one item, so a line per member.
+            return PasteboardWriter.items(for: payload, plainText: true)
+        }
+        return payload.members.enumerated().compactMap { index, member in
+            makeWriter(kind: member.kind, payload: member, fallbackText: "", timestamp: item.timestamp, number: index + 1)
+        }
+    }
+
+    private func makeWriter(
+        kind: ClipboardKind,
+        payload: ClipboardPayload?,
+        fallbackText: String,
+        timestamp: Date,
+        number: Int? = nil
+    ) -> (any NSPasteboardWriting)? {
+        switch kind {
         case .text:
             let pasteboardItem = NSPasteboardItem()
-            pasteboardItem.setString(payload?.text ?? item.preview, forType: .string)
+            pasteboardItem.setString(payload?.text ?? fallbackText, forType: .string)
             if let rtf = payload?.richText { pasteboardItem.setData(rtf, forType: .rtf) }
             return pasteboardItem
         case .url:
-            let text = (payload?.text ?? item.preview).trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = (payload?.text ?? fallbackText).trimmingCharacters(in: .whitespacesAndNewlines)
             if let url = URL(string: text) { return url as NSURL }
             let pasteboardItem = NSPasteboardItem()
             pasteboardItem.setString(text, forType: .string)
             return pasteboardItem
         case .color:
             let pasteboardItem = NSPasteboardItem()
-            pasteboardItem.setString(payload?.text ?? item.preview, forType: .string)
+            pasteboardItem.setString(payload?.text ?? fallbackText, forType: .string)
             return pasteboardItem
         case .image:
             guard let source = payload?.imageFileURL else { return nil }
             let provider = ImagePromiseProvider(fileType: UTType.png.identifier, delegate: self)
             provider.sourceURL = source
-            provider.suggestedName = "Clipboard Image \(Self.nameFormatter.string(from: item.timestamp)).png"
+            let suffix = number.map { " \($0)" } ?? ""
+            provider.suggestedName = "Clipboard Image \(Self.nameFormatter.string(from: timestamp))\(suffix).png"
             return provider
         case .file, .video:
             guard let url = payload?.fileURL else { return nil }
             return url as NSURL
+        case .group:
+            return nil
         }
     }
 
@@ -291,7 +333,8 @@ final class CardInteractionView: NSView, NSDraggingSource, NSFilePromiseProvider
     nonisolated func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         MainActor.assumeIsolated {
             guard context == .outsideApplication, let item else { return [] }
-            guard item.kind.isFileBacked else { return .copy }
+            // Only files can move; a group of nothing but files moves like one.
+            guard item.kind.isFileBacked || item.memberKind?.isFileBacked == true else { return .copy }
             return dragMode == .move ? [.move, .copy] : .copy
         }
     }

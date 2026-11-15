@@ -22,6 +22,11 @@ struct HistoryFeature {
         var folders: IdentifiedArrayOf<ClipboardFolder> = []
         var activeScope: HistoryScope = .history
         var selectedID: UUID?
+        /// Cards picked with ⌘-click, ⇧-click, ⇧←/→ or ⌘A, to merge, paste,
+        /// copy or delete together. The ring (`selectedID`) still marks the cursor.
+        var markedIDs: Set<UUID> = []
+        /// Where a ⇧-click range starts.
+        var markAnchor: UUID?
         /// Whether the selection ring should glide (navigation) or snap (reloads).
         var selectionAnimated = true
         var searchText = ""
@@ -79,6 +84,7 @@ struct HistoryFeature {
         @Shared(.recordSensitive) var recordSensitive
         @Shared(.recognizeImageText) var recognizeImageText
         @Shared(.fetchLinkTitles) var fetchLinkTitles
+        @Shared(.groupMultiCopies) var groupMultiCopies
         @Shared(.dragMode) var dragMode
         @Shared(.showShortcutHints) var showShortcutHints
         @Shared(.capturePaused) var capturePaused
@@ -96,6 +102,16 @@ struct HistoryFeature {
         }
         var isSearching: Bool { !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         var isPreviewOpen: Bool { previewID != nil }
+        var isMarking: Bool { !markedIDs.isEmpty }
+        /// The picked cards in copy order (oldest first), the order a merge keeps.
+        var markedItems: [ClipboardItem] {
+            items.filter { markedIDs.contains($0.id) }.sorted { $0.timestamp < $1.timestamp }
+        }
+
+        mutating func clearMarks() {
+            markedIDs = []
+            markAnchor = nil
+        }
         var selectedIndex: Int? { selectedID.flatMap { items.index(id: $0) } }
         var selectedItem: ClipboardItem? { selectedID.flatMap { items[id: $0] } }
         var paletteResults: [PaletteCommand] {
@@ -158,6 +174,7 @@ struct HistoryFeature {
         }
 
         mutating func remove(_ id: UUID) {
+            markedIDs.remove(id)
             guard let index = items.index(id: id) else { return }
             items.remove(at: index)
             if selectedID == id { selectNeighbor(after: index) }
@@ -247,6 +264,19 @@ struct HistoryFeature {
         case ingested(IngestResult)
         case itemUpdated(ClipboardItem)
         case itemTapped(UUID)
+        /// ⌘-click: add the card to the multi-selection, or take it out.
+        case toggleMark(UUID)
+        /// ⇧-click: select every card from the anchor to this one.
+        case extendMark(to: UUID)
+        case extendSelection(KeyCommand.Move)
+        case selectAll
+        case clearMarks
+        case mergeMarked
+        case merged(IngestResult, count: Int)
+        case split(UUID)
+        case splitFinished([IngestResult])
+        case pasteMarked(plainText: Bool, dismiss: Bool)
+        case deleteMarked
         case paste(UUID, PasteOptions)
         case copyOnly(UUID)
         case copyText(String, toast: String)
@@ -339,6 +369,7 @@ struct HistoryFeature {
                 let retainCount = state.$retainCount
                 let maxAgeHours = state.$maxAgeHours
                 let sensitiveMaxAge = state.$sensitiveMaxAgeMinutes
+                let groupMultiCopies = state.$groupMultiCopies
                 return .merge(
                     .run { send in
                         try await clipboardStore.prepare()
@@ -349,7 +380,7 @@ struct HistoryFeature {
                         logger.error("Store preparation failed: \(error.localizedDescription)")
                     },
                     .run { send in
-                        for await snapshot in monitor.changes() {
+                        for await snapshot in monitor.changes({ groupMultiCopies.wrappedValue }) {
                             // Paused: ignore everything except the app's own writes (so pasting still bumps items).
                             if capturePaused.wrappedValue, snapshot.ownMarkerID == nil { continue }
                             do {
@@ -402,6 +433,7 @@ struct HistoryFeature {
                 state.previewZoomed = false
                 state.previewRevealed = false
                 state.dialog = nil
+                state.clearMarks()
                 state.selectionAnimated = false
                 state.selectedID = state.items.first?.id
                 return .merge(
@@ -484,6 +516,7 @@ struct HistoryFeature {
 
             case let .itemsLoaded(items):
                 state.items = IdentifiedArray(uniqueElements: items)
+                state.markedIDs.formIntersection(items.map(\.id))
                 state.hasLoaded = true
                 state.selectionAnimated = false
                 if let selected = state.selectedID, state.items[id: selected] != nil {
@@ -513,7 +546,7 @@ struct HistoryFeature {
             case let .ingested(.inserted(item)):
                 guard state.activeScope == .history else { return .send(.pruneTick) }
                 if state.isSearching { return .merge(.send(.reload), enrichment(for: item)) }
-                guard state.kindFilter.matches(item.kind) else { return .merge(.send(.pruneTick), enrichment(for: item)) }
+                guard state.kindFilter.matches(item) else { return .merge(.send(.pruneTick), enrichment(for: item)) }
                 let insertIndex = state.items.firstIndex { !$0.isPinned } ?? state.items.endIndex
                 state.items.insert(item, at: insertIndex)
                 state.applyRetention()
@@ -550,7 +583,18 @@ struct HistoryFeature {
                 return .none
 
             case let .itemUpdated(item):
-                if state.items[id: item.id] != nil { state.items[id: item.id] = item }
+                if let groupID = item.groupID {
+                    // A member caught up (thumbnail, OCR, link title): refresh it in its group.
+                    if let index = state.items[id: groupID]?.members.firstIndex(where: { $0.id == item.id }) {
+                        state.items[id: groupID]?.members[index] = item
+                    }
+                    return .none
+                }
+                if state.items[id: item.id] != nil {
+                    var updated = item
+                    updated.members = state.items[id: item.id]?.members ?? item.members
+                    state.items[id: item.id] = updated
+                }
                 if state.previewID == item.id { return loadPreview(item.id) }
                 return .none
 
@@ -679,6 +723,17 @@ struct HistoryFeature {
             case let .openItem(id):
                 return .run { _ in
                     guard let payload = try await clipboardStore.payload(id) else { return }
+                    if payload.kind == .group {
+                        for member in payload.members {
+                            if let url = member.fileURL ?? member.imageFileURL {
+                                await workspace.open(url)
+                            } else if member.kind == .url, let text = member.text,
+                                      let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                                await workspace.open(url)
+                            }
+                        }
+                        return
+                    }
                     if let url = payload.fileURL ?? payload.imageFileURL {
                         await workspace.open(url)
                     } else if payload.kind == .url, let text = payload.text,
@@ -727,6 +782,7 @@ struct HistoryFeature {
             case let .setKindFilter(filter):
                 guard filter != state.kindFilter else { return .none }
                 state.kindFilter = filter
+                state.clearMarks()
                 state.selectedID = nil
                 state.selectionAnimated = false
                 return .merge(closePreviewEffect(&state), .send(.reload))
@@ -734,6 +790,7 @@ struct HistoryFeature {
             case let .setScope(scope):
                 guard scope != state.activeScope else { return .none }
                 state.activeScope = scope
+                state.clearMarks()
                 state.selectedID = nil
                 state.selectionAnimated = false
                 state.searchText = ""
@@ -1083,9 +1140,11 @@ struct HistoryFeature {
                         state.isSearchFocused = false
                         return flash
                     }
+                    if state.isMarking { return .merge(flash, .send(.clearMarks, animation: .smooth(duration: 0.2))) }
                     if state.isPreviewOpen { return .merge(flash, .send(.closePreview)) }
                     return .merge(flash, .send(.dismiss(.userDismissed)))
                 case let .confirm(plainText):
+                    if state.markedIDs.count > 1 { return .merge(flash, .send(.pasteMarked(plainText: plainText, dismiss: true))) }
                     guard let id = state.selectedID else { return flash }
                     return .merge(flash, .send(.paste(id, plainText ? .plain : .standard)))
                 case let .vertical(move):
@@ -1104,6 +1163,7 @@ struct HistoryFeature {
                 case .first: return .send(.move(.first))
                 case .last: return .send(.move(.last))
                 case .deleteSelected:
+                    if state.isMarking { return .merge(flash, animated(.deleteMarked, .smooth(duration: 0.25))) }
                     guard let id = state.selectedID else { return flash }
                     return .merge(flash, animated(.delete(id), .smooth(duration: 0.25)))
                 case .focusSearch:
@@ -1124,6 +1184,7 @@ struct HistoryFeature {
                     guard state.items.indices.contains(index) else { return .none }
                     return .send(.paste(state.items[index].id, .standard))
                 case .copyOnly:
+                    if state.markedIDs.count > 1 { return .merge(flash, .send(.pasteMarked(plainText: false, dismiss: false))) }
                     guard let id = state.selectedID else { return flash }
                     return .merge(flash, .send(.copyOnly(id)))
                 case .togglePin:
@@ -1216,6 +1277,15 @@ struct HistoryFeature {
                 case .copyPath:
                     guard let item = state.selectedItem, item.kind.isFileBacked || item.kind == .image else { return flash }
                     return .merge(flash, .send(.copyPath(item.id)))
+                case let .extendSelection(move):
+                    return .merge(flash, .send(.extendSelection(move), animation: .smooth(duration: 0.2)))
+                case .selectAll:
+                    return .merge(flash, .send(.selectAll, animation: .smooth(duration: 0.2)))
+                case .merge:
+                    return .merge(flash, .send(.mergeMarked))
+                case .split:
+                    guard let id = state.selectedID else { return flash }
+                    return .merge(flash, .send(.split(id)))
                 }
 
             case .panelEvent(.didResignKey), .panelEvent(.clickedOutside):
@@ -1249,6 +1319,193 @@ struct HistoryFeature {
                     return .send(.performSmartAction(id, action))
                 }
 
+            // MARK: Multi-selection, merge & split
+
+            case let .toggleMark(id):
+                guard state.items[id: id] != nil else { return .none }
+                // The first ⌘-click keeps the card under the ring too, like Finder.
+                if state.markedIDs.isEmpty, let current = state.selectedID, current != id {
+                    state.markedIDs.insert(current)
+                }
+                if state.markedIDs.remove(id) == nil { state.markedIDs.insert(id) }
+                state.markAnchor = id
+                state.selectedID = id
+                state.selectionAnimated = true
+                return .run { _ in await workspace.haptic(.alignment) }
+
+            case let .extendMark(to: id):
+                guard let target = state.items.index(id: id) else { return .none }
+                let anchorID = state.markAnchor ?? state.selectedID ?? id
+                let anchor = state.items.index(id: anchorID) ?? target
+                let range = min(anchor, target)...max(anchor, target)
+                state.markedIDs.formUnion(range.map { state.items[$0].id })
+                state.markAnchor = anchorID
+                state.selectedID = id
+                state.selectionAnimated = true
+                return .run { _ in await workspace.haptic(.alignment) }
+
+            case let .extendSelection(move):
+                guard let current = state.selectedIndex else { return .none }
+                let target = current + (move == .next ? 1 : -1)
+                guard state.items.indices.contains(target) else {
+                    return .run { _ in await workspace.haptic(.generic) }
+                }
+                let currentID = state.items[current].id
+                let targetID = state.items[target].id
+                if state.markedIDs.contains(targetID) {
+                    // Heading back over the selection shrinks it.
+                    state.markedIDs.remove(currentID)
+                } else {
+                    state.markedIDs.insert(currentID)
+                    state.markedIDs.insert(targetID)
+                }
+                state.markAnchor = state.markAnchor ?? currentID
+                state.selectedID = targetID
+                state.scrollTarget = targetID
+                state.selectionAnimated = true
+                if state.isPreviewOpen {
+                    state.previewID = targetID
+                    state.previewRevealed = false
+                    state.previewFailed = false
+                    state.previewZoomed = false
+                    return loadPreview(targetID)
+                }
+                return .none
+
+            case .selectAll:
+                guard !state.items.isEmpty else { return .none }
+                state.markedIDs = Set(state.items.ids)
+                state.markAnchor = state.selectedID
+                return .none
+
+            case .clearMarks:
+                state.clearMarks()
+                return .none
+
+            case .mergeMarked:
+                let marked = state.markedItems
+                guard marked.count > 1 else {
+                    return .merge(
+                        .run { _ in await workspace.haptic(.generic) },
+                        animated(.showToast("Select items to merge with ⌘-click", symbol: "square.stack"), .bouncy)
+                    )
+                }
+                let ids = marked.map(\.id)
+                let folderID = state.activeScope.folderID
+                let count = marked.reduce(0) { $0 + max($1.members.count, 1) }
+                return .run { send in
+                    let result = try await clipboardStore.merge(ids, folderID)
+                    await send(.merged(result, count: count), animation: .smooth(duration: 0.28))
+                } catch: { error, _ in
+                    logger.error("Merge failed: \(error.localizedDescription)")
+                }
+
+            case let .merged(result, count):
+                let id: UUID
+                switch result {
+                case let .inserted(item): id = item.id
+                case let .touched(existing): id = existing
+                case .ignored: return .none
+                }
+                state.clearMarks()
+                state.selectedID = id
+                state.scrollTarget = id
+                state.recentID = id
+                var effects: [Effect<Action>] = [
+                    .send(.reload),
+                    .send(.reloadFolders),
+                    .run { _ in await workspace.haptic(.levelChange) },
+                    animated(.showToast("Merged \(count) items into a group", symbol: "square.stack.fill"), .bouncy),
+                    .run { send in
+                        try await clock.sleep(for: .milliseconds(1600))
+                        await send(.recentExpired(id), animation: .smooth)
+                    }
+                    .cancellable(id: CancelID.recent, cancelInFlight: true),
+                ]
+                if case let .inserted(item) = result { effects.append(enrichment(for: item)) }
+                return .merge(effects)
+
+            case let .split(id):
+                guard let item = state.items[id: id], item.isGroup else {
+                    return .merge(
+                        .run { _ in await workspace.haptic(.generic) },
+                        animated(.showToast("Only groups can be split", symbol: "square.stack"), .bouncy)
+                    )
+                }
+                return .run { send in
+                    let results = try await clipboardStore.split(id)
+                    await send(.splitFinished(results), animation: .smooth(duration: 0.28))
+                } catch: { error, _ in
+                    logger.error("Split failed: \(error.localizedDescription)")
+                }
+
+            case let .splitFinished(results):
+                let ids: [UUID] = results.compactMap {
+                    switch $0 {
+                    case let .inserted(item): item.id
+                    case let .touched(id): id
+                    case .ignored: nil
+                    }
+                }
+                guard !ids.isEmpty else { return .none }
+                // The pieces come back selected, ready to paste, merge again or delete.
+                state.markedIDs = Set(ids)
+                state.markAnchor = ids.last
+                state.selectedID = ids.last
+                state.scrollTarget = ids.last
+                return .merge(
+                    .send(.reload),
+                    .send(.reloadFolders),
+                    .run { _ in await workspace.haptic(.levelChange) },
+                    animated(.showToast("Split into \(ids.count) items", symbol: "square.stack.3d.down.right"), .bouncy)
+                )
+
+            case let .pasteMarked(plainText, dismiss):
+                let ids = state.markedItems.map(\.id)
+                guard ids.count > 1 else { return .none }
+                if dismiss { state.flashID = state.selectedID }
+                return .run { send in
+                    var members: [ClipboardPayload] = []
+                    for id in ids {
+                        guard let payload = try await clipboardStore.payload(id) else { continue }
+                        members += payload.kind == .group ? payload.members : [payload]
+                    }
+                    let texts = members.compactMap(\.textForm)
+                    let payload = ClipboardPayload(kind: .group, text: texts.isEmpty ? nil : texts.joined(separator: "\n"), members: members)
+                    // A fresh marker matches no row, so the monitor ignores this
+                    // write instead of recording it: pasting together saves nothing.
+                    await paste.write(payload, UUID(), plainText)
+                    if dismiss {
+                        await workspace.haptic(.levelChange)
+                        try await clock.sleep(for: .milliseconds(150))
+                        await send(.dismiss(.pasted))
+                    } else {
+                        await workspace.haptic(.generic)
+                        await send(.showToast("Copied \(ids.count) items together", symbol: "checkmark.circle.fill"), animation: .bouncy)
+                    }
+                } catch: { error, _ in
+                    logger.error("Paste together failed: \(error.localizedDescription)")
+                }
+
+            case .deleteMarked:
+                let ids = state.items.filter { state.markedIDs.contains($0.id) }.map(\.id)
+                guard !ids.isEmpty else { return .none }
+                let closesPreview = state.previewID.map { ids.contains($0) } ?? false
+                for id in ids { state.remove(id) }
+                state.clearMarks()
+                state.selectionAnimated = true
+                var effects: [Effect<Action>] = [
+                    .run { send in
+                        try await clipboardStore.delete(ids)
+                        await send(.reloadFolders)
+                    } catch: { error, _ in
+                        logger.error("Delete failed: \(error.localizedDescription)")
+                    },
+                    animated(.showToast("Deleted \(ids.count) items", symbol: "trash"), .bouncy),
+                ]
+                if closesPreview { effects.append(.send(.closePreview)) }
+                return .merge(effects)
+
             // MARK: Retention
 
             case .pruneTick:
@@ -1264,6 +1521,7 @@ struct HistoryFeature {
                 let doomed = Set(ids)
                 let selectedIndex = state.selectedIndex
                 state.items.removeAll { doomed.contains($0.id) }
+                state.markedIDs.subtract(doomed)
                 if let selectedID = state.selectedID, doomed.contains(selectedID) {
                     state.selectNeighbor(after: selectedIndex ?? 0)
                     state.selectionAnimated = false
@@ -1291,6 +1549,7 @@ struct HistoryFeature {
 
             case .cleared:
                 state.items.removeAll()
+                state.clearMarks()
                 state.folders.removeAll()
                 state.activeScope = .history
                 state.selectedID = nil
@@ -1375,6 +1634,8 @@ struct HistoryFeature {
         @Shared(.fetchLinkTitles) var fetchLinkTitles
         @Shared(.recognizeImageText) var recognizeImageText
         switch item.kind {
+        case .group:
+            return .merge(item.members.map(enrichment(for:)))
         case .file, .video:
             return .run { send in
                 if let updated = try await clipboardStore.generateFileThumbnail(item.id) {
@@ -1428,6 +1689,9 @@ struct HistoryFeature {
         case .secondaryCopy: "⇧⌘C"
         case .previousScope, .nextScope, .selectScope: KeyboardLayout.scopeKeysLabel
         case .setFilter: "⌥1–6"
+        case .merge: "⌘M"
+        case .split: "⇧⌘M"
+        case .selectAll: "⌘A"
         default: nil
         }
         guard let key else { return .none }

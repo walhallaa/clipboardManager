@@ -29,6 +29,16 @@ enum CommandCatalog {
     static func commands(for state: HistoryFeature.State) -> [PaletteCommand] {
         var commands: [PaletteCommand] = []
 
+        let markedCount = state.markedIDs.count
+        if markedCount > 1 {
+            commands += [
+                .init(id: "paste-marked", title: "Paste \(markedCount) Selected Items Together", symbol: "arrow.down.doc.fill", shortcut: "↩", keywords: "multiple all combine", kind: .key(.confirm(plainText: false))),
+                .init(id: "merge", title: "Merge \(markedCount) Selected Items", symbol: "square.stack.fill", shortcut: "⌘M", keywords: "group combine join stack", kind: .key(.merge)),
+                .init(id: "copy-marked", title: "Copy \(markedCount) Selected Items Together", symbol: "doc.on.doc.fill", shortcut: "⌘C", keywords: "multiple all", kind: .key(.copyOnly)),
+                .init(id: "delete-marked", title: "Delete \(markedCount) Selected Items", symbol: "trash", shortcut: "⌫", keywords: "remove multiple", kind: .key(.deleteSelected)),
+            ]
+        }
+
         if let item = state.selectedItem {
             commands += [
                 .init(id: "paste", title: "Paste", symbol: "arrow.down.doc", shortcut: "↩", keywords: "insert", kind: .key(.confirm(plainText: false))),
@@ -74,7 +84,18 @@ enum CommandCatalog {
             if item.isSensitive {
                 commands.append(.init(id: "reveal", title: "Reveal Hidden Value", symbol: "eye.slash", shortcut: "⌘E", keywords: "password secret show", kind: .key(.reveal)))
             }
-            commands.append(.init(id: "delete", title: "Delete Item", symbol: "trash", shortcut: "⌫", keywords: "remove", kind: .key(.deleteSelected)))
+            if item.isGroup {
+                commands.append(.init(id: "split", title: "Split into \(item.members.count) Items", symbol: "square.stack.3d.down.right", shortcut: "⇧⌘M", keywords: "ungroup separate group", kind: .key(.split)))
+            }
+            if markedCount <= 1 {
+                commands.append(.init(id: "delete", title: "Delete Item", symbol: "trash", shortcut: "⌫", keywords: "remove", kind: .key(.deleteSelected)))
+            }
+        }
+        if !state.items.isEmpty, markedCount < state.items.count {
+            commands.append(.init(id: "select-all", title: "Select All", symbol: "checkmark.circle", shortcut: "⌘A", keywords: "multiple merge", kind: .key(.selectAll)))
+        }
+        if markedCount > 0 {
+            commands.append(.init(id: "deselect", title: "Deselect All", symbol: "circle", shortcut: "esc", keywords: "clear selection", kind: .key(.escape)))
         }
 
         commands.append(.init(id: "search", title: "Search", symbol: "magnifyingglass", shortcut: "⌘F", keywords: "find", kind: .key(.focusSearch)))

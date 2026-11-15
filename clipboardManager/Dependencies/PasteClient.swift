@@ -24,35 +24,10 @@ extension PasteClient: DependencyKey {
             await MainActor.run {
                 let pasteboard = NSPasteboard.general
                 pasteboard.clearContents()
-                let item = NSPasteboardItem()
-                item.setString(markerID.uuidString, forType: .ownMarker)
-
-                switch payload.kind {
-                case .text, .url, .color:
-                    if let text = payload.text {
-                        item.setString(text, forType: .string)
-                        if payload.kind == .url, let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                            item.setString(url.absoluteString, forType: .URL)
-                        }
-                    }
-                    if !plainText, let rtf = payload.richText {
-                        item.setData(rtf, forType: .rtf)
-                    }
-                case .image:
-                    if let url = payload.imageFileURL, let png = try? Data(contentsOf: url) {
-                        item.setData(png, forType: .png)
-                        if let tiff = NSImage(data: png)?.tiffRepresentation {
-                            item.setData(tiff, forType: .tiff)
-                        }
-                        item.setString(url.absoluteString, forType: .fileURL)
-                    }
-                case .file, .video:
-                    if let url = payload.fileURL {
-                        item.setString(url.absoluteString, forType: .fileURL)
-                        item.setString(url.path, forType: .string)
-                    }
-                }
-                pasteboard.writeObjects([item])
+                let items = PasteboardWriter.items(for: payload, plainText: plainText)
+                // The marker rides on the first item: that's the one the monitor reads.
+                items.first?.setString(markerID.uuidString, forType: .ownMarker)
+                pasteboard.writeObjects(items)
             }
         },
         simulatePaste: {
@@ -83,6 +58,56 @@ extension PasteClient: DependencyKey {
         isAccessibilityTrusted: { true },
         requestAccessibility: {}
     )
+}
+
+/// Turns payloads into pasteboard items, shared by paste and copy.
+@MainActor
+enum PasteboardWriter {
+    /// One item for a single payload. A group becomes one item per member, the
+    /// way Finder copies several files, so apps that take many (Finder, Mail,
+    /// Notes, chat apps) get them all. A group of only text pastes as one text,
+    /// a line per member, since text fields read just the first item.
+    static func items(for payload: ClipboardPayload, plainText: Bool) -> [NSPasteboardItem] {
+        guard payload.kind == .group else { return [item(for: payload, plainText: plainText)] }
+        let textOnly = payload.members.allSatisfy { [.text, .url, .color].contains($0.kind) }
+        if textOnly {
+            return [item(for: ClipboardPayload(kind: .text, text: payload.text ?? ""), plainText: true)]
+        }
+        return payload.members.map { item(for: $0, plainText: plainText) }
+    }
+
+    static func item(for payload: ClipboardPayload, plainText: Bool) -> NSPasteboardItem {
+        let item = NSPasteboardItem()
+        switch payload.kind {
+        case .text, .url, .color:
+            if let text = payload.text {
+                item.setString(text, forType: .string)
+                if payload.kind == .url, let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    item.setString(url.absoluteString, forType: .URL)
+                }
+            }
+            if !plainText, let rtf = payload.richText {
+                item.setData(rtf, forType: .rtf)
+            }
+        case .image:
+            if let url = payload.imageFileURL, let png = try? Data(contentsOf: url) {
+                item.setData(png, forType: .png)
+                if let tiff = NSImage(data: png)?.tiffRepresentation {
+                    item.setData(tiff, forType: .tiff)
+                }
+                item.setString(url.absoluteString, forType: .fileURL)
+            }
+        case .file, .video:
+            if let url = payload.fileURL {
+                item.setString(url.absoluteString, forType: .fileURL)
+                item.setString(url.path, forType: .string)
+            }
+        case .group:
+            // Nested groups are flattened when they're made; never stored.
+            if let text = payload.text { item.setString(text, forType: .string) }
+        }
+        return item
+    }
 }
 
 /// Resolves and caches the key code for "V" on the current keyboard layout.

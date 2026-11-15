@@ -10,11 +10,12 @@ import AppKit
 import ComposableArchitecture
 
 struct ClipboardMonitorClient: Sendable {
-    var changes: @Sendable () -> AsyncStream<PasteboardSnapshot>
+    /// `grouped` is read on every change: whether a multi-item copy stays one item.
+    var changes: @Sendable (_ grouped: @escaping @Sendable () -> Bool) -> AsyncStream<PasteboardSnapshot>
 }
 
 extension ClipboardMonitorClient: DependencyKey {
-    static let liveValue = ClipboardMonitorClient {
+    static let liveValue = ClipboardMonitorClient { grouped in
         AsyncStream { continuation in
             let task = Task { @MainActor in
                 let pasteboard = NSPasteboard.general
@@ -26,7 +27,7 @@ extension ClipboardMonitorClient: DependencyKey {
                     lastChangeCount = current
                     if let snapshot = PasteboardSnapshot(pasteboard: pasteboard) {
                         // Newest-first insertion downstream keeps a multi-copy in its original order.
-                        for item in snapshot.copiedItems.reversed() {
+                        for item in snapshot.copiedItems(grouped: grouped()).reversed() {
                             continuation.yield(item)
                         }
                     }
@@ -37,7 +38,7 @@ extension ClipboardMonitorClient: DependencyKey {
         }
     }
 
-    static let previewValue = ClipboardMonitorClient { AsyncStream { _ in } }
+    static let previewValue = ClipboardMonitorClient { _ in AsyncStream { _ in } }
 }
 
 extension DependencyValues {

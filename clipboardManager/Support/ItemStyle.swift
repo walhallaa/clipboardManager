@@ -38,13 +38,29 @@ extension ClipboardItem {
         if let codeLanguage {
             return ItemStyle(symbol: "chevron.left.forwardslash.chevron.right", tileSymbol: "chevron.left.forwardslash.chevron.right", title: codeLanguage.displayName, tint: .purple, gradient: (.purple, .indigo))
         }
+        if kind == .group {
+            // A stack in the colour of what it holds; indigo when it's a mix.
+            let base = memberKind.map(ItemStyle.plain)
+            return ItemStyle(
+                symbol: "square.stack", tileSymbol: "square.stack.fill", title: groupTitle,
+                tint: base?.tint ?? .indigo, gradient: base?.gradient ?? (.indigo, .purple)
+            )
+        }
+        return ItemStyle.plain(kind)
+    }
+}
+
+extension ItemStyle {
+    /// How a kind looks with nothing more specific to say about the item.
+    static func plain(_ kind: ClipboardKind) -> ItemStyle {
         switch kind {
-        case .url: return ItemStyle(symbol: "link", tileSymbol: "link", title: "Link", tint: .blue, gradient: (.blue, .cyan))
-        case .image: return ItemStyle(symbol: "photo", tileSymbol: "photo", title: "Image", tint: .teal, gradient: (.teal, .cyan))
-        case .color: return ItemStyle(symbol: "paintpalette", tileSymbol: "paintpalette.fill", title: "Color", tint: .pink, gradient: (.pink, .orange))
-        case .file: return ItemStyle(symbol: "doc", tileSymbol: "doc.fill", title: "File", tint: .orange, gradient: (.orange, .yellow))
-        case .video: return ItemStyle(symbol: "film", tileSymbol: "film.fill", title: "Video", tint: .orange, gradient: (.orange, .red))
-        case .text: return ItemStyle(symbol: "text.alignleft", tileSymbol: "text.alignleft", title: "Text", tint: .secondary, gradient: (.gray, .gray))
+        case .url: ItemStyle(symbol: "link", tileSymbol: "link", title: "Link", tint: .blue, gradient: (.blue, .cyan))
+        case .image: ItemStyle(symbol: "photo", tileSymbol: "photo", title: "Image", tint: .teal, gradient: (.teal, .cyan))
+        case .color: ItemStyle(symbol: "paintpalette", tileSymbol: "paintpalette.fill", title: "Color", tint: .pink, gradient: (.pink, .orange))
+        case .file: ItemStyle(symbol: "doc", tileSymbol: "doc.fill", title: "File", tint: .orange, gradient: (.orange, .yellow))
+        case .video: ItemStyle(symbol: "film", tileSymbol: "film.fill", title: "Video", tint: .orange, gradient: (.orange, .red))
+        case .text: ItemStyle(symbol: "text.alignleft", tileSymbol: "text.alignleft", title: "Text", tint: .secondary, gradient: (.gray, .gray))
+        case .group: ItemStyle(symbol: "square.stack", tileSymbol: "square.stack.fill", title: "Group", tint: .indigo, gradient: (.indigo, .purple))
         }
     }
 }

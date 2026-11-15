@@ -16,6 +16,9 @@ enum ClipboardKind: String, Codable, Sendable, CaseIterable, Hashable {
     case image
     case file
     case video
+    /// Several items copied (or merged) together. Members are rows of their own
+    /// with `parentID` set; they never show up in lists on their own.
+    case group
 
     var isFileBacked: Bool { self == .file || self == .video }
 
@@ -27,6 +30,7 @@ enum ClipboardKind: String, Codable, Sendable, CaseIterable, Hashable {
         case .image: "photo"
         case .file: "doc"
         case .video: "film"
+        case .group: "square.stack"
         }
     }
 
@@ -38,6 +42,20 @@ enum ClipboardKind: String, Codable, Sendable, CaseIterable, Hashable {
         case .image: "Image"
         case .file: "File"
         case .video: "Video"
+        case .group: "Group"
+        }
+    }
+
+    /// "3 Images": used to name groups by what they hold.
+    var pluralTitle: String {
+        switch self {
+        case .text: "Texts"
+        case .url: "Links"
+        case .color: "Colors"
+        case .image: "Images"
+        case .file: "Files"
+        case .video: "Videos"
+        case .group: "Groups"
         }
     }
 }
@@ -89,6 +107,21 @@ struct ClipboardItem: Identifiable, Equatable, Hashable, Sendable {
     /// What the text is and what to do with it (email, phone, sum…). Detected
     /// once on load, like `codeLanguage`; primary action first.
     var smartActions: [SmartAction] = []
+    /// Group items only: the members in copy order (light items, thumbnails only).
+    var members: [ClipboardItem] = []
+    /// Group items only: the kind every member shares, nil when they're mixed.
+    var memberKind: ClipboardKind? = nil
+    /// Set on members: the group they belong to.
+    var groupID: UUID? = nil
+
+    var isGroup: Bool { kind == .group }
+
+    /// "3 Images", "2 Files", or "4 Items" when the kinds are mixed.
+    var groupTitle: String {
+        let count = members.count
+        guard let memberKind else { return "\(count) Items" }
+        return count == 1 ? "1 \(memberKind.title)" : "\(count) \(memberKind.pluralTitle)"
+    }
 
     var isSensitive: Bool { sensitivity != nil }
     var primarySmartAction: SmartAction? { smartActions.first(where: \.isPrimary) }
@@ -137,6 +170,7 @@ struct ClipboardItem: Identifiable, Equatable, Hashable, Sendable {
 
     var displayTitle: String {
         switch kind {
+        case .group: groupTitle
         case .file, .video: fileName ?? preview
         case .url: linkTitle ?? URL(string: preview)?.host() ?? preview
         default: preview
@@ -146,6 +180,7 @@ struct ClipboardItem: Identifiable, Equatable, Hashable, Sendable {
     /// Header label: a sensitive kind, a detected code language, or the plain kind.
     var headerTitle: String {
         if let sensitivity { return sensitivityDetail.map { "\(sensitivity.title) · \($0)" } ?? sensitivity.title }
+        if isGroup { return groupTitle }
         if let codeLanguage { return codeLanguage.displayName }
         // Say what the text *is*: "Phone", not "Text" next to a tiny glyph.
         if let primarySmartAction { return primarySmartAction.shortSubject }
@@ -155,6 +190,7 @@ struct ClipboardItem: Identifiable, Equatable, Hashable, Sendable {
 
     var headerSymbol: String {
         if let sensitivity { return sensitivity.symbol }
+        if isGroup { return ClipboardKind.group.symbolName }
         if codeLanguage != nil { return "chevron.left.forwardslash.chevron.right" }
         if let primarySmartAction { return primarySmartAction.subjectSymbol }
         if kind == .url, MapsLink.isMaps(URL(string: preview)) { return "mappin.and.ellipse" }
@@ -179,6 +215,9 @@ struct ClipboardPayload: Sendable, Equatable {
     var fileURL: URL?
     var bookmark: Data?
     var fileName: String?
+    /// Group payloads: one per member, in copy order. `text` then holds the
+    /// members' text forms joined by newlines (for ⇧⌘C and text-only pastes).
+    var members: [ClipboardPayload] = []
 }
 
 /// A user-created collection. Items in a folder leave the history timeline and
@@ -247,5 +286,12 @@ enum KindFilter: String, CaseIterable, Sendable, Equatable, Identifiable {
 
     func matches(_ kind: ClipboardKind) -> Bool {
         kinds?.contains(kind) ?? true
+    }
+
+    /// A group shows under a filter when all its members are of that kind.
+    func matches(_ item: ClipboardItem) -> Bool {
+        if matches(item.kind) { return true }
+        guard let memberKind = item.memberKind else { return false }
+        return matches(memberKind)
     }
 }

@@ -32,6 +32,9 @@ struct PreviewSheetView: View {
     let onOpen: @MainActor () -> Void
     var onRevealInFinder: @MainActor () -> Void = {}
     var onSmartAction: @MainActor (SmartAction) -> Void = { _ in }
+    var onSplit: @MainActor () -> Void = {}
+    /// Resolves a stored thumbnail name, for group members.
+    var thumbnailResolver: (String) -> URL? = { _ in nil }
     let onToggleReveal: @MainActor () -> Void
     let onCopyColor: @MainActor (ColorFormat) -> Void
     let onCopyText: @MainActor (String) -> Void
@@ -97,6 +100,14 @@ struct PreviewSheetView: View {
             }
             if item.kind.isFileBacked || item.kind == .url || item.kind == .image {
                 keyedButton(item.kind == .url ? "Open Link" : "Open", symbol: "arrow.up.forward.app", key: "⌘O", action: onOpen)
+                    .panelButtonStyle()
+            }
+            if item.isGroup {
+                if item.members.contains(where: { $0.kind != .text && $0.kind != .color }) {
+                    keyedButton("Open All", symbol: "arrow.up.forward.app", key: "⌘O", action: onOpen)
+                        .panelButtonStyle()
+                }
+                keyedButton("Split", symbol: "square.stack.3d.down.right", key: "⇧⌘M", action: onSplit)
                     .panelButtonStyle()
             }
             ForEach(headerActions) { action in
@@ -191,6 +202,9 @@ struct PreviewSheetView: View {
             return [item.isFileAvailable ? Formatting.bytes(item.byteCount) : "Original file not found"]
         case .url:
             return URL(string: item.preview)?.host().map { [$0] } ?? []
+        case .group:
+            let weighty = item.members.contains { $0.kind == .image || $0.kind.isFileBacked }
+            return weighty && item.byteCount > 0 ? [Formatting.bytes(item.byteCount)] : []
         default:
             return []
         }
@@ -274,6 +288,12 @@ struct PreviewSheetView: View {
                 .padding(.bottom, 10)
             } else {
                 DelayedSpinner()
+            }
+        case .group:
+            if item.isSensitive, !revealed {
+                MaskedBody(masked: item.preview, kind: item.sensitivity ?? .credential, detail: item.sensitivityDetail)
+            } else {
+                GroupGridBody(members: item.members, thumbnailResolver: thumbnailResolver)
             }
         }
     }

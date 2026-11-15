@@ -28,6 +28,9 @@ struct PasteboardSnapshot: Sendable {
     var fileURLs: [URL]
     var colorHex: String?
     var source: SourceApp
+    /// One snapshot per pasteboard item when a copy holds several (Finder files,
+    /// Photos images, mixed selections), in copy order. Empty for single copies.
+    var members: [PasteboardSnapshot] = []
 
     private static let maxRichTextBytes = 2 * 1024 * 1024
 
@@ -56,11 +59,15 @@ struct PasteboardSnapshot: Sendable {
 
         // Image bytes are only copied when nothing else will win classification
         // (files beat images, non-empty text beats images), so rich-text copies that
-        // also carry a TIFF never pay for the copy. Multi-select copies put one image
-        // per pasteboard item, so every item is read, not just the first.
+        // also carry a TIFF never pay for the copy. A multi-item copy is read item by
+        // item instead, so its images are only ever read once, into `members`.
+        let pasteboardItems = pasteboard.pasteboardItems ?? []
         let hasText = !(string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if urls.isEmpty, !hasText {
-            images = (pasteboard.pasteboardItems ?? []).compactMap { item in
+        // The app's own writes are only ever "touched": never read their bytes.
+        if pasteboardItems.count > 1 || ownMarkerID != nil {
+            images = []
+        } else if urls.isEmpty, !hasText {
+            images = pasteboardItems.compactMap { item in
                 item.data(forType: .png) ?? item.data(forType: .tiff)
             }
         } else {
@@ -78,13 +85,47 @@ struct PasteboardSnapshot: Sendable {
         } else {
             source = .unknown
         }
+
+        if pasteboardItems.count > 1, ownMarkerID == nil {
+            let base = self
+            members = pasteboardItems.map { Self(item: $0, base: base) }
+        }
+    }
+
+    /// One pasteboard item of a multi-item copy, with the copy's flags and source.
+    @MainActor
+    private init(item: NSPasteboardItem, base: PasteboardSnapshot) {
+        changeCount = base.changeCount
+        ownMarkerID = nil
+        isConcealed = base.isConcealed
+        isTransient = base.isTransient
+        source = base.source
+        colorHex = nil
+        let fileURL = item.string(forType: .fileURL).flatMap(URL.init(string:)).flatMap { $0.isFileURL ? $0 : nil }
+        fileURLs = fileURL.map { [$0] } ?? []
+        string = item.string(forType: .string)
+        if let rtfData = item.data(forType: .rtf), rtfData.count <= Self.maxRichTextBytes {
+            rtf = rtfData
+        } else {
+            rtf = nil
+        }
+        let hasText = !(string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if fileURL == nil, !hasText, let data = item.data(forType: .png) ?? item.data(forType: .tiff) {
+            images = [data]
+        } else {
+            images = []
+        }
     }
 
     var hasImage: Bool { !images.isEmpty }
 
-    /// A multi-select copy of images or files becomes one snapshot per image or file,
-    /// so each gets its own item. Anything else comes back as a single snapshot.
-    var copiedItems: [PasteboardSnapshot] {
+    /// What to record for this copy. A multi-item copy stays one snapshot (one
+    /// group item) when `grouped`, or becomes one snapshot per pasteboard item.
+    /// Anything else comes back as a single snapshot.
+    func copiedItems(grouped: Bool) -> [PasteboardSnapshot] {
+        if members.count > 1 {
+            return grouped ? [self] : members
+        }
         if fileURLs.count > 1 {
             return fileURLs.map { url in
                 var item = self

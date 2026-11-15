@@ -55,6 +55,7 @@ struct DragPreviewView: View {
         case .color: ""
         case .image: item.pixelSize?.label ?? ""
         case .file, .video: Formatting.bytes(item.byteCount)
+        case .group: item.groupTitle
         }
     }
 
@@ -122,6 +123,37 @@ struct DragPreviewView: View {
                             .truncationMode(.head)
                     }
                 }
+            }
+        case .group:
+            // The first picture (if any) on a little stack, then what's in it.
+            HStack(spacing: 10) {
+                ZStack {
+                    ForEach(0..<2, id: \.self) { layer in
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(secondary.opacity(0.18))
+                            .frame(width: 48, height: 48)
+                            .offset(x: CGFloat(2 - layer) * 3, y: CGFloat(layer - 2) * 3)
+                    }
+                    Group {
+                        if let thumbnail {
+                            Image(decorative: thumbnail, scale: 2)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                        } else {
+                            Image(systemName: item.style.tileSymbol)
+                                .font(.title3)
+                                .foregroundStyle(secondary)
+                        }
+                    }
+                    .frame(width: 48, height: 48)
+                    .background(isDark ? Color(white: 0.22) : Color(white: 0.94))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                Text(item.members.map(\.displayTitle).filter { !$0.isEmpty }.joined(separator: ", "))
+                    .font(.caption)
+                    .foregroundStyle(foreground)
+                    .lineLimit(3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }

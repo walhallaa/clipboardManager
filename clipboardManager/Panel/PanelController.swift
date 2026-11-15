@@ -191,10 +191,10 @@ final class PanelController: NSObject, NSWindowDelegate {
             emit(.key(.togglePreview)); return true
         case KeyboardLayout.leftArrow:
             if editingText && !command { return false }
-            emit(.key(command ? .first : .previous)); return true
+            emit(.key(command ? .first : shift ? .extendSelection(.previous) : .previous)); return true
         case KeyboardLayout.rightArrow:
             if editingText && !command { return false }
-            emit(.key(command ? .last : .next)); return true
+            emit(.key(command ? .last : shift ? .extendSelection(.next) : .next)); return true
         case KeyboardLayout.upArrow:
             emit(.key(.vertical(option ? .pageUp : command ? .top : .lineUp))); return true
         case KeyboardLayout.downArrow:
@@ -248,6 +248,12 @@ final class PanelController: NSObject, NSWindowDelegate {
             case ("e", false, false): emit(.key(.reveal))
             case ("o", false, false): emit(.key(.open))
             case ("u", false, false): emit(.key(.openUpdate))
+            case ("a", false, false):
+                // In the search field ⌘A selects its text, as everywhere else.
+                if editingText { return false }
+                emit(.key(.selectAll))
+            case ("m", false, false): emit(.key(.merge))
+            case ("m", true, false): emit(.key(.split))
             // Layouts that print the brackets on some other key still work.
             case ("[", _, _): emit(.key(.previousScope))
             case ("]", _, _): emit(.key(.nextScope))

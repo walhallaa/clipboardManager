@@ -48,6 +48,16 @@ enum KeyCommand: Equatable, Sendable {
     case open
     case revealInFinder
     case copyPath
+    /// ⇧← / ⇧→: grow (or shrink) the multi-selection.
+    case extendSelection(Move)
+    /// ⌘A: select every card in view.
+    case selectAll
+    /// ⌘M: merge the selected cards into a new group.
+    case merge
+    /// ⇧⌘M: save each item of the selected group on its own.
+    case split
+
+    enum Move: Equatable, Sendable { case previous, next }
 }
 
 enum VerticalMove: Equatable, Sendable {

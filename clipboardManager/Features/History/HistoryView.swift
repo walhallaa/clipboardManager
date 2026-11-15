@@ -113,6 +113,8 @@ struct HistoryView: View {
                     onOpen: { store.send(.openItem(item.id)) },
                     onRevealInFinder: { store.send(.revealInFinder(item.id)) },
                     onSmartAction: { store.send(.performSmartAction(item.id, $0)) },
+                    onSplit: { store.send(.split(item.id)) },
+                    thumbnailResolver: clipboardStore.thumbnailURL,
                     onToggleReveal: { store.send(.toggleReveal) },
                     onCopyColor: { store.send(.copyColor(item.id, $0)) },
                     onCopyText: { store.send(.copyText($0, toast: "Text copied")) },
@@ -203,6 +205,7 @@ struct HistoryView: View {
         ("⌘K", "Commands"), ("⌘1–9", "Paste #"), ("⌘D", "Item Action"), ("⇧⌘D", "2nd Action"), ("⌘C", "Copy"), ("⌘T", "Paste As"), ("⌘P", "Pin"), ("⌘L", "Sensitive"),
         ("⌘S", "Save to Folder"), ("⌘F", "Search"), (KeyboardLayout.scopeKeysLabel, "Folders"), ("⌘O", "Open"),
         ("⌘E", "Reveal"), ("⌘N", "New Folder"), ("⌥⌘C", "Copy Path"), ("⇧⌘R", "Show in Finder"),
+        ("⌘-click", "Select"), ("⌘M", "Merge"), ("⇧⌘M", "Split"), ("⌘A", "Select All"),
         ("⇧⌘P", "Pause"), ("⌘\(KeyboardLayout.settingsKeyCharacter)", "Settings"),
     ] }
 
@@ -258,6 +261,7 @@ struct HistoryView: View {
                     hint("⇧⌘R", "Show in Finder")
                 }
                 if item.kind == .text { hint("⌘L", item.isSensitive ? "Not Sensitive" : "Sensitive") }
+                if item.isGroup { hint("⇧⌘M", "Split") }
             }
             hint("⌘K", "Commands")
             hint("space", "Close")
@@ -266,10 +270,34 @@ struct HistoryView: View {
     }
 
     private var defaultHints: some View {
+        if store.isMarking {
+            return AnyView(markingHints)
+        }
         if store.isPreviewOpen && store.keyboardNavigation {
             return AnyView(previewHints)
         }
         return AnyView(regularHints)
+    }
+
+    /// With several cards picked, the keys act on all of them.
+    private var markingHints: some View {
+        let count = store.markedIDs.count
+        return HStack(spacing: 12) {
+            Text("\(count) selected")
+                .fontWeight(.semibold)
+                .foregroundStyle(.primary)
+            if count > 1 {
+                hint("↩", "Paste Together")
+                hint("⌘C", "Copy Together")
+                hint("⌘M", "Merge")
+            }
+            hint("⌫", "Delete")
+            hint("⇧← →", "Extend")
+            hint("⌘A", "All")
+            hint("esc", "Deselect")
+        }
+        .lineLimit(1)
+        .transition(.opacity)
     }
 
     private var regularHints: some View {
@@ -632,6 +660,7 @@ struct HistoryView: View {
         // Read the store once per update, not once per card: these go through
         // TCA's observation (and @Shared settings) on every access.
         let selectedID = store.selectedID
+        let markedIDs = store.markedIDs
         let flashID = store.flashID
         let recentID = store.recentID
         let showsHints = (store.showShortcutHints && store.keyboardNavigation) || store.modifierHint == .command
@@ -655,6 +684,8 @@ struct HistoryView: View {
                     item: row.item,
                     index: row.index,
                     isSelected: row.item.id == selectedID,
+                    isMarked: markedIDs.contains(row.item.id),
+                    markedCount: markedIDs.count,
                     isFlashing: row.item.id == flashID,
                     isRecent: row.item.id == recentID,
                     showShortcutHint: showsHints && row.index < 9,
@@ -809,9 +840,17 @@ struct HistoryView: View {
             moveToFolder: { store.send(.moveItem(id, toFolder: $0), animation: .smooth(duration: 0.25)) },
             newFolder: { store.send(.newFolderTapped(thenAdd: id)) },
             openPrivacySettings: { store.send(.delegate(.openSettings(.privacy))) },
+            toggleMark: { store.send(.toggleMark(id), animation: .smooth(duration: 0.2)) },
+            extendMark: { store.send(.extendMark(to: id), animation: .smooth(duration: 0.2)) },
+            mergeMarked: { store.send(.mergeMarked) },
+            pasteMarked: { store.send(.pasteMarked(plainText: false, dismiss: true)) },
+            deleteMarked: { store.send(.deleteMarked, animation: .smooth(duration: 0.25)) },
+            split: { store.send(.split(id)) },
             payload: { [clipboardStore] in try? await clipboardStore.payload(id) },
-            thumbnailURL: item.thumbnailPath.map(clipboardStore.thumbnailURL),
-            iconURL: item.linkIconPath.map(clipboardStore.thumbnailURL)
+            // A group drags with its first picture, if it has one.
+            thumbnailURL: (item.thumbnailPath ?? item.members.lazy.compactMap(\.thumbnailPath).first).map(clipboardStore.thumbnailURL),
+            iconURL: item.linkIconPath.map(clipboardStore.thumbnailURL),
+            thumbnailResolver: clipboardStore.thumbnailURL
         )
     }
 }

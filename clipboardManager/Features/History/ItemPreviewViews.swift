@@ -13,6 +13,8 @@ struct ItemPreviewView: View {
     let item: ClipboardItem
     let thumbnailURL: URL?
     var iconURL: URL?
+    /// Resolves a stored thumbnail name, for group members.
+    var thumbnailResolver: (String) -> URL? = { _ in nil }
     var highlight: String = ""
     var sensitiveLifetime: TimeInterval?
 
@@ -32,6 +34,7 @@ struct ItemPreviewView: View {
             case .color: ColorPreview(hex: item.preview)
             case .image: ImagePreview(thumbnailURL: thumbnailURL, recognizedText: item.preview, highlight: highlight)
             case .file, .video: FilePreview(item: item, thumbnailURL: thumbnailURL)
+            case .group: GroupMosaic(members: item.members, thumbnailResolver: thumbnailResolver)
             }
         }
     }
@@ -530,14 +533,15 @@ struct AppIconView: View {
     }
 }
 
-private struct FileIconView: View {
+struct FileIconView: View {
     let path: String?
+    var size: CGFloat = 64
 
     var body: some View {
         Image(nsImage: icon)
             .resizable()
             .aspectRatio(contentMode: .fit)
-            .frame(width: 64, height: 64)
+            .frame(width: size, height: size)
     }
 
     private var icon: NSImage {

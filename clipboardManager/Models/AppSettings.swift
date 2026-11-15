@@ -217,6 +217,12 @@ extension SharedReaderKey where Self == AppStorageKey<Bool>.Default {
         Self[.appStorage("recognizeImageText"), default: true]
     }
 
+    /// Keep a multi-item copy (several files, images or a mixed selection) as one
+    /// group item instead of one item per piece.
+    static var groupMultiCopies: Self {
+        Self[.appStorage("groupMultiItemCopies"), default: true]
+    }
+
     /// Fetch page titles for copied links.
     static var fetchLinkTitles: Self {
         Self[.appStorage("fetchLinkTitles"), default: true]

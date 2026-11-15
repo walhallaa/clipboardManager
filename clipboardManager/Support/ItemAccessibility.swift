@@ -44,6 +44,7 @@ extension ClipboardItem {
         case .file: return "File"
         case .video: return "Video"
         case .text: return "Text"
+        case .group: return "Group of \(groupTitle.lowercased())"
         }
     }
 
@@ -77,6 +78,8 @@ extension ClipboardItem {
             return text
         case .text:
             return truncated(preview)
+        case .group:
+            return truncated(members.map(\.displayTitle).filter { !$0.isEmpty }.joined(separator: ", "))
         }
     }
 

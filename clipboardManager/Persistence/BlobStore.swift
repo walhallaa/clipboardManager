@@ -101,6 +101,26 @@ struct BlobStore: Sendable {
         }
     }
 
+    /// Copies a stored image under a new name (an APFS clone, so no extra space
+    /// until one of them changes). Returns the new name, or nil if it failed.
+    func copyImage(named name: String, to newName: String) -> String? {
+        copy(imageURL(for: name), to: imageURL(for: newName)) ? newName : nil
+    }
+
+    func copyThumbnail(named name: String, to newName: String) -> String? {
+        copy(thumbnailURL(for: name), to: thumbnailURL(for: newName)) ? newName : nil
+    }
+
+    private func copy(_ source: URL, to destination: URL) -> Bool {
+        do {
+            try FileManager.default.copyItem(at: source, to: destination)
+            return true
+        } catch {
+            Self.logger.error("Copy failed for \(source.lastPathComponent): \(error.localizedDescription)")
+            return false
+        }
+    }
+
     func remove(imageName: String?, thumbnailName: String?) {
         if let imageName { try? FileManager.default.removeItem(at: imageURL(for: imageName)) }
         if let thumbnailName { try? FileManager.default.removeItem(at: thumbnailURL(for: thumbnailName)) }

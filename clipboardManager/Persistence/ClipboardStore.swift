@@ -66,6 +66,7 @@ final class ClipboardStore: @unchecked Sendable {
         "sourceAppName", "sourceBundleID", "byteCount", "fileName", "fileURL", "bookmark",
         "imagePath", "thumbnailPath", "pixelWidth", "pixelHeight", "contentHash",
         "folderID", "sensitivity", "linkTitle", "linkIconPath",
+        "memberKind", "parentID",
     ]
 
     static func searchTerms(_ search: String) -> [String] {
@@ -82,7 +83,8 @@ final class ClipboardStore: @unchecked Sendable {
                 NSSortDescriptor(key: "isPinned", ascending: false),
                 NSSortDescriptor(key: "timestamp", ascending: false),
             ]
-            var predicates: [NSPredicate] = []
+            // Group members only ever appear inside their group.
+            var predicates: [NSPredicate] = [NSPredicate(format: "parentID == nil")]
             let terms = Self.searchTerms(query.search)
             switch query.scope {
             case .history:
@@ -100,11 +102,64 @@ final class ClipboardStore: @unchecked Sendable {
                 ))
             }
             if let kinds = query.kinds {
-                predicates.append(NSPredicate(format: "type IN %@", kinds.map(\.rawValue)))
+                let raw = kinds.map(\.rawValue)
+                // A group counts as its members' kind when they all share one.
+                predicates.append(NSPredicate(format: "type IN %@ OR memberKind IN %@", raw, raw))
             }
             request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
             if let limit = query.limit { request.fetchLimit = limit }
-            return try context.fetch(request).compactMap { ClipboardItem(row: $0) }
+            var items = try context.fetch(request).compactMap { ClipboardItem(row: $0) }
+            let groupIDs = items.filter(\.isGroup).map(\.id)
+            if !groupIDs.isEmpty {
+                let members = try fetchMemberItems(of: groupIDs)
+                for index in items.indices where items[index].isGroup {
+                    items[index].members = members[items[index].id] ?? []
+                }
+            }
+            return items
+        }
+    }
+
+    /// Light member items for the given groups, in copy order.
+    private func fetchMemberItems(of groupIDs: [UUID]) throws -> [UUID: [ClipboardItem]] {
+        let request = NSFetchRequest<NSDictionary>(entityName: "ClipboardEntity")
+        request.resultType = .dictionaryResultType
+        request.propertiesToFetch = Self.listProperties
+        request.predicate = NSPredicate(format: "parentID IN %@", groupIDs)
+        request.sortDescriptors = [NSSortDescriptor(key: "memberIndex", ascending: true)]
+        var members: [UUID: [ClipboardItem]] = [:]
+        for row in try context.fetch(request) {
+            guard let item = ClipboardItem(row: row), let parent = item.groupID else { continue }
+            members[parent, default: []].append(item)
+        }
+        return members
+    }
+
+    /// A group's member rows, in copy order.
+    private func fetchMembers(of groupID: UUID) throws -> [ClipboardEntity] {
+        let request: NSFetchRequest<ClipboardEntity> = ClipboardEntity.fetchRequest()
+        request.predicate = NSPredicate(format: "parentID == %@", groupID as CVarArg)
+        request.sortDescriptors = [NSSortDescriptor(key: "memberIndex", ascending: true)]
+        return try context.fetch(request)
+    }
+
+    /// The given rows plus the members of any groups among them.
+    private func withMembers(_ entities: [ClipboardEntity]) throws -> [ClipboardEntity] {
+        let groupIDs = entities.filter { $0.type == ClipboardKind.group.rawValue }.compactMap(\.id)
+        guard !groupIDs.isEmpty else { return entities }
+        let request: NSFetchRequest<ClipboardEntity> = ClipboardEntity.fetchRequest()
+        request.predicate = NSPredicate(format: "parentID IN %@", groupIDs)
+        return entities + (try context.fetch(request))
+    }
+
+    private static func blobNames(_ entities: [ClipboardEntity]) -> [(String?, String?, String?)] {
+        entities.map { ($0.imagePath, $0.thumbnailPath, $0.linkIconPath) }
+    }
+
+    private func removeBlobs(_ files: [(String?, String?, String?)]) {
+        for (image, thumb, icon) in files {
+            blobs.remove(imageName: image, thumbnailName: thumb)
+            blobs.remove(imageName: nil, thumbnailName: icon)
         }
     }
 
@@ -112,7 +167,12 @@ final class ClipboardStore: @unchecked Sendable {
         try await persistence.ready()
         return try await context.perform { [self] in
             guard let entity = try fetchEntity(id: id) else { return nil }
-            return payload(from: entity)
+            guard entity.type == ClipboardKind.group.rawValue else { return payload(from: entity) }
+            var payload = ClipboardPayload(kind: .group)
+            payload.members = try fetchMembers(of: id).map(payload(from:))
+            let texts = payload.members.compactMap(\.textForm)
+            payload.text = texts.isEmpty ? nil : texts.joined(separator: "\n")
+            return payload
         }
     }
 
@@ -171,9 +231,9 @@ final class ClipboardStore: @unchecked Sendable {
 
     func deleteFolder(id: UUID, strategy: FolderDeletion) async throws {
         try await persistence.ready()
-        let files: [(String?, String?)] = try await context.perform { [self] in
+        let files: [(String?, String?, String?)] = try await context.perform { [self] in
             let items = try context.fetch(Self.itemsRequest(inFolder: id))
-            var files: [(String?, String?)] = []
+            var files: [(String?, String?, String?)] = []
             switch strategy {
             case .moveItemsToHistory:
                 for item in items {
@@ -181,14 +241,15 @@ final class ClipboardStore: @unchecked Sendable {
                     item.timestamp = Date()
                 }
             case .deleteItems:
-                files = items.map { ($0.imagePath, $0.thumbnailPath) }
-                items.forEach(context.delete)
+                let doomed = try withMembers(items)
+                files = Self.blobNames(doomed)
+                doomed.forEach(context.delete)
             }
             if let folder = try fetchFolder(id: id) { context.delete(folder) }
             try context.save()
             return files
         }
-        for (image, thumb) in files { blobs.remove(imageName: image, thumbnailName: thumb) }
+        removeBlobs(files)
     }
 
     func moveItem(id: UUID, toFolder folderID: UUID?) async throws {
@@ -213,9 +274,25 @@ final class ClipboardStore: @unchecked Sendable {
         if options.ignoreConcealed, snapshot.isConcealed || snapshot.isTransient {
             return .ignored
         }
+        if snapshot.members.count > 1 {
+            // One group for the whole copy. Pieces that can't be recorded drop out;
+            // repeats inside one copy are kept once.
+            var seen: Set<String> = []
+            let drafts = snapshot.members.compactMap(Draft.init(snapshot:)).filter {
+                ($0.sensitive == nil || options.recordSensitive) && seen.insert($0.hash).inserted
+            }
+            switch drafts.count {
+            case 0: return .ignored
+            case 1: return try await insert(drafts[0])
+            default: return try await insertGroup(drafts)
+            }
+        }
         guard let draft = Draft(snapshot: snapshot) else { return .ignored }
         if draft.sensitive != nil, !options.recordSensitive { return .ignored }
+        return try await insert(draft)
+    }
 
+    private func insert(_ draft: Draft) async throws -> IngestResult {
         if let existing = try await existingID(hash: draft.hash) {
             _ = try await touch(id: existing)
             return .touched(existing)
@@ -223,10 +300,8 @@ final class ClipboardStore: @unchecked Sendable {
 
         let id = UUID()
         let stored: BlobStore.StoredImage?
-        if draft.kind == .image, let data = draft.imageData {
-            stored = try await Task.detached(priority: .userInitiated) { [blobs] in
-                try blobs.storeImage(data, id: id)
-            }.value
+        if draft.kind == .image {
+            stored = try await storeImage(of: draft, id: id)
             guard stored != nil else { return .ignored }
         } else {
             stored = nil
@@ -234,38 +309,235 @@ final class ClipboardStore: @unchecked Sendable {
 
         let item = try await context.perform { [self] in
             let entity = ClipboardEntity(context: context)
-            entity.id = id
-            entity.timestamp = Date()
-            entity.type = draft.kind.rawValue
-            entity.isPinned = false
-            entity.contentHash = draft.hash
-            entity.sourceAppName = draft.source.name
-            entity.sourceBundleID = draft.source.bundleID
-            entity.previewText = draft.preview
-            entity.contentDescriptionString = draft.preview
-            entity.text = draft.text
-            entity.richTextData = draft.richText
-            entity.byteCount = draft.byteCount
-            if let sensitive = draft.sensitive {
-                entity.sensitivity = Self.encodeSensitivity(sensitive.kind, detail: sensitive.detail)
-            }
-            if let stored {
-                entity.imagePath = stored.imageName
-                entity.thumbnailPath = stored.thumbnailName
-                entity.pixelWidth = Int32(stored.pixelSize.width)
-                entity.pixelHeight = Int32(stored.pixelSize.height)
-                entity.byteCount = stored.byteCount
-            }
-            if let fileURL = draft.fileURL {
-                entity.fileURL = fileURL
-                entity.fileName = fileURL.lastPathComponent
-                entity.bookmark = FileBookmark.make(for: fileURL)
-                entity.byteCount = Int64((try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-            }
+            fill(entity, id: id, draft: draft, stored: stored)
             try context.save()
             return ClipboardItem(entity: entity)
         }
         return .inserted(item)
+    }
+
+    private func insertGroup(_ drafts: [Draft]) async throws -> IngestResult {
+        let hash = Self.groupHash(drafts.map(\.hash))
+        if let existing = try await existingID(hash: hash) {
+            _ = try await touch(id: existing)
+            return .touched(existing)
+        }
+
+        var members: [(id: UUID, draft: Draft, stored: BlobStore.StoredImage?)] = []
+        for draft in drafts {
+            let id = UUID()
+            if draft.kind == .image {
+                guard let stored = try await storeImage(of: draft, id: id) else { continue }
+                members.append((id, draft, stored))
+            } else {
+                members.append((id, draft, nil))
+            }
+        }
+        if members.count < 2 {
+            guard let only = members.first else { return .ignored }
+            // Every other piece failed to store: record the survivor on its own.
+            if let stored = only.stored { blobs.remove(imageName: stored.imageName, thumbnailName: stored.thumbnailName) }
+            return try await insert(only.draft)
+        }
+
+        let item = try await context.perform { [self] in
+            let groupID = UUID()
+            let children = members.enumerated().map { index, member in
+                let entity = ClipboardEntity(context: context)
+                fill(entity, id: member.id, draft: member.draft, stored: member.stored)
+                entity.parentID = groupID
+                entity.memberIndex = Int32(index)
+                return entity
+            }
+            let parent = makeGroup(id: groupID, members: children, hash: hash)
+            try context.save()
+            var item = ClipboardItem(entity: parent)
+            item.members = children.map(ClipboardItem.init(entity:))
+            return item
+        }
+        return .inserted(item)
+    }
+
+    private func storeImage(of draft: Draft, id: UUID) async throws -> BlobStore.StoredImage? {
+        guard let data = draft.imageData else { return nil }
+        return try await Task.detached(priority: .userInitiated) { [blobs] in
+            try blobs.storeImage(data, id: id)
+        }.value
+    }
+
+    private func fill(_ entity: ClipboardEntity, id: UUID, draft: Draft, stored: BlobStore.StoredImage?) {
+        entity.id = id
+        entity.timestamp = Date()
+        entity.type = draft.kind.rawValue
+        entity.isPinned = false
+        entity.contentHash = draft.hash
+        entity.sourceAppName = draft.source.name
+        entity.sourceBundleID = draft.source.bundleID
+        entity.previewText = draft.preview
+        entity.contentDescriptionString = draft.preview
+        entity.text = draft.text
+        entity.richTextData = draft.richText
+        entity.byteCount = draft.byteCount
+        if let sensitive = draft.sensitive {
+            entity.sensitivity = Self.encodeSensitivity(sensitive.kind, detail: sensitive.detail)
+        }
+        if let stored {
+            entity.imagePath = stored.imageName
+            entity.thumbnailPath = stored.thumbnailName
+            entity.pixelWidth = Int32(stored.pixelSize.width)
+            entity.pixelHeight = Int32(stored.pixelSize.height)
+            entity.byteCount = stored.byteCount
+        }
+        if let fileURL = draft.fileURL {
+            entity.fileURL = fileURL
+            entity.fileName = fileURL.lastPathComponent
+            entity.bookmark = FileBookmark.make(for: fileURL)
+            entity.byteCount = Int64((try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+    }
+
+    /// Creates the parent row for `members` (already inserted, in copy order).
+    /// Its preview and search text summarise the members; a sensitive member
+    /// masks the whole group and gives it the sensitive-item lifetime.
+    private func makeGroup(id: UUID, members: [ClipboardEntity], hash: String) -> ClipboardEntity {
+        let parent = ClipboardEntity(context: context)
+        parent.id = id
+        parent.timestamp = Date()
+        parent.type = ClipboardKind.group.rawValue
+        parent.isPinned = false
+        parent.contentHash = hash
+        parent.sourceAppName = members.first?.sourceAppName
+        parent.sourceBundleID = members.first?.sourceBundleID
+        parent.byteCount = members.reduce(0) { $0 + $1.byteCount }
+        let kinds = members.map { ClipboardKind(rawValue: $0.type ?? "") ?? .text }
+        if let first = kinds.first, kinds.allSatisfy({ $0 == first }) {
+            parent.memberKind = first.rawValue
+        } else if kinds.allSatisfy(\.isFileBacked) {
+            parent.memberKind = ClipboardKind.file.rawValue
+        }
+        parent.sensitivity = members.lazy.compactMap(\.sensitivity).first
+
+        let titles = members.map { member -> String in
+            if let name = member.fileName { return name }
+            let preview = (member.previewText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if member.type == ClipboardKind.image.rawValue, preview.isEmpty { return "Image" }
+            return preview
+        }
+        let summary = titles.map { $0.replacingOccurrences(of: "\n", with: " ") }.joined(separator: " · ")
+        parent.previewText = String(summary.prefix(400))
+        parent.contentDescriptionString = parent.previewText
+        // Searchable text: full member text, never the raw value of a sensitive member.
+        let searchable = zip(members, titles).map { member, title in
+            member.sensitivity == nil ? (member.text ?? title) : title
+        }
+        parent.text = String(searchable.joined(separator: "\n").prefix(20_000))
+        return parent
+    }
+
+    static func groupHash(_ memberHashes: [String]) -> String {
+        Draft.hash(of: Data(memberHashes.joined(separator: "|").utf8), kind: .group)
+    }
+
+    // MARK: - Merge & split
+
+    /// Saves a new group holding copies of `ids` in the given order (a group
+    /// among them contributes its members) into `folderID`, or History when nil.
+    /// The originals stay as they are. An identical group already in History is
+    /// bumped instead.
+    func merge(ids: [UUID], folderID: UUID?) async throws -> IngestResult {
+        try await persistence.ready()
+        return try await context.perform { [self] in
+            var sources: [ClipboardEntity] = []
+            for id in ids {
+                guard let entity = try fetchEntity(id: id) else { continue }
+                if entity.type == ClipboardKind.group.rawValue {
+                    sources += try fetchMembers(of: id)
+                } else {
+                    sources.append(entity)
+                }
+            }
+            // Overlapping groups share members: keep each piece once, first place wins.
+            var seen: Set<String> = []
+            sources = sources.filter { seen.insert($0.contentHash ?? UUID().uuidString).inserted }
+            guard sources.count >= 2 else { return .ignored }
+            let hash = Self.groupHash(sources.map { $0.contentHash ?? "" })
+            if folderID == nil, let existing = try existingIDNow(hash: hash), let entity = try fetchEntity(id: existing) {
+                entity.timestamp = Date()
+                try context.save()
+                return .touched(existing)
+            }
+            let groupID = UUID()
+            let children = sources.enumerated().map { index, source in
+                duplicate(source, parentID: groupID, index: index)
+            }
+            let parent = makeGroup(id: groupID, members: children, hash: hash)
+            parent.folderID = folderID
+            try context.save()
+            var item = ClipboardItem(entity: parent)
+            item.members = children.map(ClipboardItem.init(entity:))
+            return .inserted(item)
+        }
+    }
+
+    /// Saves each member of group `id` as an item of its own, in copy order,
+    /// next to the group (same folder). The group stays. In History, a member
+    /// that is already there is bumped rather than saved twice.
+    func split(id: UUID) async throws -> [IngestResult] {
+        try await persistence.ready()
+        return try await context.perform { [self] in
+            guard let group = try fetchEntity(id: id), group.type == ClipboardKind.group.rawValue else { return [] }
+            var results: [IngestResult] = []
+            // Dictionary fetches don't see unsaved rows, so repeats inside this
+            // group are caught here rather than by `existingIDNow`.
+            var made: Set<String> = []
+            for member in try fetchMembers(of: id) {
+                let hash = member.contentHash ?? ""
+                guard made.insert(hash).inserted else { continue }
+                if group.folderID == nil, let existing = try existingIDNow(hash: hash),
+                   let entity = try fetchEntity(id: existing) {
+                    entity.timestamp = Date()
+                    results.append(.touched(existing))
+                    continue
+                }
+                let copy = duplicate(member, parentID: nil, index: 0)
+                copy.folderID = group.folderID
+                results.append(.inserted(ClipboardItem(entity: copy)))
+            }
+            try context.save()
+            return results
+        }
+    }
+
+    /// A new row with `source`'s content and its own copies of the stored files.
+    private func duplicate(_ source: ClipboardEntity, parentID: UUID?, index: Int) -> ClipboardEntity {
+        let id = UUID()
+        let copy = ClipboardEntity(context: context)
+        copy.id = id
+        copy.timestamp = Date()
+        copy.type = source.type
+        copy.isPinned = false
+        copy.contentHash = source.contentHash
+        copy.sourceAppName = source.sourceAppName
+        copy.sourceBundleID = source.sourceBundleID
+        copy.previewText = source.previewText
+        copy.contentDescriptionString = source.contentDescriptionString
+        copy.text = source.text
+        copy.content = source.content
+        copy.richTextData = source.richTextData
+        copy.byteCount = source.byteCount
+        copy.fileName = source.fileName
+        copy.fileURL = source.fileURL
+        copy.bookmark = source.bookmark
+        copy.pixelWidth = source.pixelWidth
+        copy.pixelHeight = source.pixelHeight
+        copy.sensitivity = source.sensitivity
+        copy.linkTitle = source.linkTitle
+        copy.imagePath = source.imagePath.flatMap { blobs.copyImage(named: $0, to: "\(id.uuidString).png") }
+        copy.thumbnailPath = source.thumbnailPath.flatMap { blobs.copyThumbnail(named: $0, to: "\(id.uuidString).png") }
+        copy.linkIconPath = source.linkIconPath.flatMap { blobs.copyThumbnail(named: $0, to: "\(id.uuidString)-icon.png") }
+        copy.parentID = parentID
+        copy.memberIndex = Int32(index)
+        return copy
     }
 
     /// Generates a Quick Look thumbnail for a file-backed item. Returns the updated item.
@@ -367,16 +639,13 @@ final class ClipboardStore: @unchecked Sendable {
         let files = try await context.perform { [self] in
             let request: NSFetchRequest<ClipboardEntity> = ClipboardEntity.fetchRequest()
             request.predicate = NSPredicate(format: "id IN %@", ids)
-            let entities = try context.fetch(request)
-            let files = entities.map { ($0.imagePath, $0.thumbnailPath, $0.linkIconPath) }
+            let entities = try withMembers(context.fetch(request))
+            let files = Self.blobNames(entities)
             entities.forEach(context.delete)
             try context.save()
             return files
         }
-        for (image, thumb, icon) in files {
-            blobs.remove(imageName: image, thumbnailName: thumb)
-            blobs.remove(imageName: nil, thumbnailName: icon)
-        }
+        removeBlobs(files)
     }
 
     func deleteAll() async throws {
@@ -397,9 +666,9 @@ final class ClipboardStore: @unchecked Sendable {
     /// Applies retention to unpinned history items (folders are exempt) and returns the removed ids.
     func prune(_ policy: RetentionPolicy) async throws -> [UUID] {
         try await persistence.ready()
-        let victims: [(UUID, String?, String?)] = try await context.perform { [self] in
+        let victims: (ids: [UUID], files: [(String?, String?, String?)]) = try await context.perform { [self] in
             let request: NSFetchRequest<ClipboardEntity> = ClipboardEntity.fetchRequest()
-            request.predicate = NSPredicate(format: "isPinned == NO AND folderID == nil")
+            request.predicate = NSPredicate(format: "isPinned == NO AND folderID == nil AND parentID == nil")
             request.sortDescriptors = [NSSortDescriptor(key: "timestamp", ascending: false)]
             let unpinned = try context.fetch(request)
             var doomed: Set<ClipboardEntity> = []
@@ -414,17 +683,16 @@ final class ClipboardStore: @unchecked Sendable {
                 let cutoff = Date().addingTimeInterval(-sensitiveMaxAge)
                 doomed.formUnion(unpinned.filter { $0.sensitivity != nil && ($0.timestamp ?? .distantPast) < cutoff })
             }
-            guard !doomed.isEmpty else { return [] }
-            let records = doomed.compactMap { entity -> (UUID, String?, String?)? in
-                guard let id = entity.id else { return nil }
-                return (id, entity.imagePath, entity.thumbnailPath)
-            }
-            doomed.forEach(context.delete)
+            guard !doomed.isEmpty else { return ([], []) }
+            let ids = doomed.compactMap(\.id)
+            let entities = try withMembers(Array(doomed))
+            let files = Self.blobNames(entities)
+            entities.forEach(context.delete)
             try context.save()
-            return records
+            return (ids, files)
         }
-        for (_, image, thumb) in victims { blobs.remove(imageName: image, thumbnailName: thumb) }
-        return victims.map(\.0)
+        removeBlobs(victims.files)
+        return victims.ids
     }
 
     // MARK: - Private helpers
@@ -451,14 +719,17 @@ final class ClipboardStore: @unchecked Sendable {
 
     /// Duplicate detection only considers the history timeline; folders keep their own copies.
     private func existingID(hash: String) async throws -> UUID? {
-        try await context.perform { [self] in
-            let request = NSFetchRequest<NSDictionary>(entityName: "ClipboardEntity")
-            request.resultType = .dictionaryResultType
-            request.propertiesToFetch = ["id"]
-            request.predicate = NSPredicate(format: "contentHash == %@ AND folderID == nil", hash)
-            request.fetchLimit = 1
-            return try context.fetch(request).first?["id"] as? UUID
-        }
+        try await context.perform { [self] in try existingIDNow(hash: hash) }
+    }
+
+    /// `existingID` for callers already on the context's queue.
+    private func existingIDNow(hash: String) throws -> UUID? {
+        let request = NSFetchRequest<NSDictionary>(entityName: "ClipboardEntity")
+        request.resultType = .dictionaryResultType
+        request.propertiesToFetch = ["id"]
+        request.predicate = NSPredicate(format: "contentHash == %@ AND folderID == nil AND parentID == nil", hash)
+        request.fetchLimit = 1
+        return try context.fetch(request).first?["id"] as? UUID
     }
 
     private func payload(from entity: ClipboardEntity) -> ClipboardPayload {
@@ -515,6 +786,8 @@ final class ClipboardStore: @unchecked Sendable {
                 }
                 entity.contentHash = Draft.hash(of: Data(text.utf8), kind: detected)
                 entity.byteCount = Int64(text.utf8.count)
+            case .group:
+                continue
             case .image, .file, .video:
                 let reachable = entity.fileURL.map { (try? $0.checkResourceIsReachable()) ?? false } ?? false
                 guard reachable, let url = entity.fileURL else {
@@ -674,7 +947,10 @@ extension ClipboardItem {
             linkIconPath: row["linkIconPath"] as? String,
             codeLanguage: nil
         )
-        if kind == .text, sensitivity == nil {
+        memberKind = (row["memberKind"] as? String).flatMap(ClipboardKind.init(rawValue:))
+        groupID = row["parentID"] as? UUID
+        // Members are only shown as tiles: no need to detect what their text is.
+        if kind == .text, sensitivity == nil, groupID == nil {
             codeLanguage = CodeLanguage.detect(preview)
             if codeLanguage == nil { smartActions = SmartDetector.actions(for: preview) }
         }
@@ -706,9 +982,22 @@ extension ClipboardItem {
             linkIconPath: entity.linkIconPath,
             codeLanguage: nil
         )
-        if kind == .text, sensitivity == nil {
+        memberKind = entity.memberKind.flatMap(ClipboardKind.init(rawValue:))
+        groupID = entity.parentID
+        if kind == .text, sensitivity == nil, groupID == nil {
             codeLanguage = CodeLanguage.detect(preview)
             if codeLanguage == nil { smartActions = SmartDetector.actions(for: preview) }
+        }
+    }
+}
+
+extension ClipboardPayload {
+    /// What this member contributes to a group's text: its text, or a file's path.
+    var textForm: String? {
+        switch kind {
+        case .text, .url, .color: text
+        case .file, .video: fileURL?.path
+        case .image, .group: nil
         }
     }
 }

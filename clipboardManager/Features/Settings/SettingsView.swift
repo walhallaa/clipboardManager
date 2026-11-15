@@ -109,6 +109,15 @@ struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+        Section("Several items at once") {
+            Toggle("Keep multi-item copies together", isOn: Binding(store.$groupMultiCopies))
+            Text(store.groupMultiCopies
+                 ? "Copying several files, images or a mixed selection saves one group you can paste in one go. Split it any time with ⇧⌘M."
+                 : "Every file, image or piece of a multi-item copy is saved as its own item. Select several with ⌘-click and press ⌘M to merge them.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .contentTransition(.opacity)
+        }
         Section("What gets captured") {
             LabeledContent("Text") { Text("Plain and rich text, code (with language detection), links, colors").foregroundStyle(.secondary) }
             LabeledContent("Images") { Text("Stored once as PNG with a small thumbnail").foregroundStyle(.secondary) }
