@@ -35,6 +35,8 @@ struct SettingsFeature {
         var launchAtLogin = false
         var launchAtLoginError: String?
         var isAccessibilityTrusted = false
+        var hasFullDiskAccess = false
+        var launchNeedsApproval = false
         var storageFootprint: Int64 = 0
         var isRecordingShortcut = false
         var updateCheck: UpdateCheckState = .idle
@@ -78,13 +80,14 @@ struct SettingsFeature {
         /// content, so a view `.task` would keep polling after it closes.
         case windowVisibilityChanged(Bool)
         case refresh
-        case statusLoaded(launchAtLogin: Bool, accessibility: Bool, storage: Int64)
+        case statusLoaded(launch: LaunchAtLoginClient.Status, accessibility: Bool, fullDiskAccess: Bool, storage: Int64)
         case launchAtLoginToggled(Bool)
         case launchAtLoginFailed(String)
         case requestAccessibility
         case openAccessibilitySettings
         case openAccessibilityDisplaySettings
         case openFullDiskAccessSettings
+        case openLoginItemsSettings
         case showOnboardingTapped
         case clearHistoryTapped
         case shortcutRecordingChanged(Bool)
@@ -133,17 +136,20 @@ struct SettingsFeature {
                     let storage = await clipboardStore.storageFootprint()
                     await send(
                         .statusLoaded(
-                            launchAtLogin: launchAtLogin.isEnabled(),
+                            launch: launchAtLogin.status(),
                             accessibility: paste.isAccessibilityTrusted(),
+                            fullDiskAccess: workspace.hasFullDiskAccess(),
                             storage: storage
                         ),
                         animation: .smooth
                     )
                 }
 
-            case let .statusLoaded(launch, accessibility, storage):
-                state.launchAtLogin = launch
+            case let .statusLoaded(launch, accessibility, fullDiskAccess, storage):
+                state.launchAtLogin = launch != .off
+                state.launchNeedsApproval = launch == .needsApproval
                 state.isAccessibilityTrusted = accessibility
+                state.hasFullDiskAccess = fullDiskAccess
                 state.storageFootprint = storage
                 return .none
 
@@ -167,8 +173,7 @@ struct SettingsFeature {
                 return .run { send in
                     paste.requestAccessibility()
                     try await clock.sleep(for: .milliseconds(500))
-                    // macOS shows its prompt only once per app; after that the call
-                    // is silent, so take the user to the switch instead.
+                    // The system prompt appears only once; after that, go straight to the switch.
                     if !paste.isAccessibilityTrusted() { await workspace.openAccessibilitySettings() }
                     await send(.refresh)
                 }
@@ -181,6 +186,9 @@ struct SettingsFeature {
 
             case .openFullDiskAccessSettings:
                 return .run { _ in await workspace.openFullDiskAccessSettings() }
+
+            case .openLoginItemsSettings:
+                return .run { _ in launchAtLogin.openLoginItemsSettings() }
 
             case .showOnboardingTapped:
                 return .send(.delegate(.showOnboarding))

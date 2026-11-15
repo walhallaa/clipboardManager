@@ -19,9 +19,12 @@ struct OnboardingFeature {
 
         var step: Step = .welcome
         var isAccessibilityTrusted = false
-        var launchAtLogin = false
+        var hasFullDiskAccess = false
+        var launchStatus: LaunchAtLoginClient.Status = .off
+        var launchAtLogin: Bool { launchStatus != .off }
         @Shared(.toggleShortcut) var toggleShortcut
         @Shared(.hasCompletedOnboarding) var hasCompletedOnboarding
+        @Shared(.onboardingStep) var savedStep
 
         var isFirstStep: Bool { step == .welcome }
         var isLastStep: Bool { step == .done }
@@ -29,15 +32,23 @@ struct OnboardingFeature {
 
     enum Action {
         case windowVisibilityChanged(Bool)
-        case statusLoaded(accessibility: Bool, launchAtLogin: Bool)
+        case refresh
+        case statusLoaded(Status)
         case next
         case back
         case requestAccessibility
         case openAccessibilitySettings
         case openFullDiskAccessSettings
+        case openLoginItemsSettings
         case launchAtLoginToggled(Bool)
         case finish(openPanel: Bool)
         case delegate(Delegate)
+
+        struct Status: Equatable, Sendable {
+            var accessibility: Bool
+            var fullDiskAccess: Bool
+            var launch: LaunchAtLoginClient.Status
+        }
 
         enum Delegate: Equatable {
             case finished(openPanel: Bool)
@@ -56,38 +67,51 @@ struct OnboardingFeature {
             switch action {
             case let .windowVisibilityChanged(visible):
                 guard visible else { return .cancel(id: CancelID.statusPolling) }
-                state.step = .welcome
-                // Accessibility is granted in System Settings while this is open,
-                // so keep checking; the step flips to a checkmark on its own.
+                // Pick up where the guide was if the app was reopened mid-way.
+                state.step = state.hasCompletedOnboarding ? .welcome : (State.Step(rawValue: state.savedStep) ?? .welcome)
+                // Permissions are granted in System Settings while this is open,
+                // so keep checking; each step flips to a checkmark on its own.
                 return .run { send in
-                    await send(.statusLoaded(accessibility: paste.isAccessibilityTrusted(), launchAtLogin: launchAtLogin.isEnabled()))
-                    for await _ in clock.timer(interval: .seconds(1)) {
-                        await send(.statusLoaded(accessibility: paste.isAccessibilityTrusted(), launchAtLogin: launchAtLogin.isEnabled()))
-                    }
+                    await send(.refresh)
+                    for await _ in clock.timer(interval: .seconds(1)) { await send(.refresh) }
                 }
                 .cancellable(id: CancelID.statusPolling, cancelInFlight: true)
 
-            case let .statusLoaded(accessibility, launch):
-                state.isAccessibilityTrusted = accessibility
-                state.launchAtLogin = launch
+            case .refresh:
+                let status = Action.Status(
+                    accessibility: paste.isAccessibilityTrusted(),
+                    fullDiskAccess: workspace.hasFullDiskAccess(),
+                    launch: launchAtLogin.status()
+                )
+                return .send(.statusLoaded(status))
+
+            case let .statusLoaded(status):
+                guard status.accessibility != state.isAccessibilityTrusted
+                    || status.fullDiskAccess != state.hasFullDiskAccess
+                    || status.launch != state.launchStatus
+                else { return .none }
+                state.isAccessibilityTrusted = status.accessibility
+                state.hasFullDiskAccess = status.fullDiskAccess
+                state.launchStatus = status.launch
                 return .none
 
             case .next:
                 guard let next = State.Step(rawValue: state.step.rawValue + 1) else { return .none }
                 state.step = next
+                state.$savedStep.withLock { $0 = next.rawValue }
                 return .none
 
             case .back:
                 guard let previous = State.Step(rawValue: state.step.rawValue - 1) else { return .none }
                 state.step = previous
+                state.$savedStep.withLock { $0 = previous.rawValue }
                 return .none
 
             case .requestAccessibility:
                 return .run { _ in
                     paste.requestAccessibility()
                     try await clock.sleep(for: .milliseconds(500))
-                    // macOS shows its prompt only once per app; after that the call
-                    // is silent, so take the user to the switch instead.
+                    // The system prompt appears only once; after that, go straight to the switch.
                     if !paste.isAccessibilityTrusted() { await workspace.openAccessibilitySettings() }
                 }
 
@@ -97,15 +121,19 @@ struct OnboardingFeature {
             case .openFullDiskAccessSettings:
                 return .run { _ in await workspace.openFullDiskAccessSettings() }
 
+            case .openLoginItemsSettings:
+                return .run { _ in launchAtLogin.openLoginItemsSettings() }
+
             case let .launchAtLoginToggled(enabled):
-                state.launchAtLogin = enabled
+                state.launchStatus = enabled ? .on : .off
                 return .run { send in
                     try? launchAtLogin.setEnabled(enabled)
-                    await send(.statusLoaded(accessibility: paste.isAccessibilityTrusted(), launchAtLogin: launchAtLogin.isEnabled()))
+                    await send(.refresh)
                 }
 
             case let .finish(openPanel):
                 state.$hasCompletedOnboarding.withLock { $0 = true }
+                state.$savedStep.withLock { $0 = 0 }
                 return .send(.delegate(.finished(openPanel: openPanel)))
 
             case .delegate:

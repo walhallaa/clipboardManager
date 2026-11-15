@@ -60,6 +60,15 @@ struct SettingsView: View {
                 get: { store.launchAtLogin },
                 set: { store.send(.launchAtLoginToggled($0)) }
             ))
+            if store.launchNeedsApproval {
+                LabeledContent {
+                    Button("Open Login Items") { store.send(.openLoginItemsSettings) }
+                } label: {
+                    Label("Almost there: turn Mahmut on in Login Items.", systemImage: "exclamationmark.circle.fill")
+                        .foregroundStyle(.orange)
+                }
+                .transition(.opacity)
+            }
             if let error = store.launchAtLoginError {
                 Text(error)
                     .font(.caption)
@@ -142,10 +151,15 @@ struct SettingsView: View {
                 Text("Lets Mahmut press ⌘V for you after you pick an item. Without it, items are copied and you paste yourself.")
             }
             LabeledContent {
-                Button("Open Settings…") { store.send(.openFullDiskAccessSettings) }
+                if store.hasFullDiskAccess {
+                    Label("Allowed", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                } else {
+                    Button("Open Settings…") { store.send(.openFullDiskAccessSettings) }
+                }
             } label: {
                 Text("Full Disk Access · optional")
-                Text("Stops macOS asking once per folder when you copy files from Desktop, Documents or Downloads. macOS doesn't report whether it's on.")
+                Text("Copy files from Desktop, Documents or Downloads without being asked once per folder.")
             }
         }
         Section("Sensitive content") {
@@ -211,7 +225,7 @@ struct SettingsView: View {
                     }
                 }
             }
-            Text("Automatic paste sends ⌘V to the app you were using, which macOS only allows with Accessibility access. If it still doesn't paste after granting, remove Mahmut from the list and add it again.")
+            Text("Automatic paste presses ⌘V for you in the app you were using, which needs Accessibility access.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Text("Mahmut asks for nothing else with this access. It never reads other apps' windows, text or screen contents — it posts one key event, to the app you were already typing in, at the moment you choose an item. Turn the toggle off and the permission is never used.")

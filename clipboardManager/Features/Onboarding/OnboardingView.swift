@@ -66,7 +66,7 @@ struct OnboardingView: View {
     private var autoPaste: some View {
         VStack(alignment: .leading, spacing: 16) {
             stepHeader(symbol: "arrow.down.doc.fill", badge: .recommended, title: "Paste in one step")
-            Text("When you pick an item, Mahmut presses ⌘V for you in the app you were using. macOS calls that **Accessibility** access. Mahmut uses it for that single keystroke. It never reads your screen or what you type.")
+            Text("When you pick an item, Mahmut presses ⌘V for you in the app you were using. That needs **Accessibility** access, used for that single keystroke only. It never reads your screen or what you type.")
                 .fixedSize(horizontal: false, vertical: true)
             statusCard(
                 granted: store.isAccessibilityTrusted,
@@ -84,30 +84,38 @@ struct OnboardingView: View {
     private var files: some View {
         VStack(alignment: .leading, spacing: 16) {
             stepHeader(symbol: "folder.fill", badge: .optional, title: "Copy files without prompts")
-            Text("The first time you copy a file from Desktop, Documents or Downloads, macOS asks whether Mahmut may read that folder, so it can show a thumbnail and paste or drag the file later. It asks once per folder.")
+            Text("Copying a file from Desktop, Documents or Downloads can bring up a request to let Mahmut read that folder, so it can show a preview and paste or drag the file later. **Full Disk Access** skips those requests.")
                 .fixedSize(horizontal: false, vertical: true)
-            Text("To skip those prompts entirely, give Mahmut **Full Disk Access**:")
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(alignment: .center, spacing: 18) {
-                VStack(alignment: .leading, spacing: 8) {
-                    numbered(1, "Open Full Disk Access in System Settings")
-                    numbered(2, "Drag this icon into the list")
-                    numbered(3, "Make sure its switch is on")
-                    Button("Open Full Disk Access") { store.send(.openFullDiskAccessSettings) }
-                        .padding(.top, 4)
-                }
-                Spacer(minLength: 0)
-                Image(nsImage: NSApp.applicationIconImage)
-                    .resizable()
-                    .frame(width: 72, height: 72)
-                    .draggable(Bundle.main.bundleURL)
-                    .help("Drag into the Full Disk Access list")
-                    .accessibilityLabel("Mahmut app icon. Drag into the Full Disk Access list.")
+            statusCard(
+                granted: store.hasFullDiskAccess,
+                grantedText: "Allowed. No folder requests.",
+                missingText: "Not allowed yet"
+            ) {
+                Button("Open Full Disk Access") { store.send(.openFullDiskAccessSettings) }
+                    .buttonStyle(.borderedProminent)
             }
-            .padding(16)
-            .background(.primary.opacity(0.05), in: .rect(cornerRadius: 14))
-            note("macOS doesn't tell apps whether Full Disk Access is on, so there's no checkmark here. The prompts simply stop appearing.")
+            if !store.hasFullDiskAccess {
+                HStack(alignment: .center, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        numbered(1, "Open Full Disk Access")
+                        numbered(2, "Drag this icon into the list")
+                        numbered(3, "Turn its switch on")
+                    }
+                    Spacer(minLength: 0)
+                    Image(nsImage: NSApp.applicationIconImage)
+                        .resizable()
+                        .frame(width: 64, height: 64)
+                        .draggable(Bundle.main.bundleURL)
+                        .help("Drag into the Full Disk Access list")
+                        .accessibilityLabel("Mahmut app icon. Drag into the Full Disk Access list.")
+                }
+                .padding(16)
+                .background(.primary.opacity(0.05), in: .rect(cornerRadius: 14))
+                .transition(.opacity)
+                note("If you're asked to quit and reopen Mahmut, go ahead: this guide picks up right here.")
+            }
         }
+        .animation(.smooth(duration: 0.25), value: store.hasFullDiskAccess)
     }
 
     private var startup: some View {
@@ -121,6 +129,20 @@ struct OnboardingView: View {
             .toggleStyle(.switch)
             .padding(16)
             .background(.primary.opacity(0.05), in: .rect(cornerRadius: 14))
+            if store.launchStatus == .needsApproval {
+                HStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.orange)
+                    Text("Almost there: turn Mahmut on in Login Items.")
+                        .font(.headline)
+                    Spacer(minLength: 8)
+                    Button("Open Login Items") { store.send(.openLoginItemsSettings) }
+                }
+                .padding(16)
+                .background(.orange.opacity(0.1), in: .rect(cornerRadius: 14))
+                .transition(.opacity)
+            }
             HStack(spacing: 8) {
                 Text("Open the panel with")
                 keycap(store.toggleShortcut.display)
@@ -128,6 +150,7 @@ struct OnboardingView: View {
                     .foregroundStyle(.secondary)
             }
         }
+        .animation(.smooth(duration: 0.25), value: store.launchStatus)
     }
 
     private var done: some View {
@@ -194,7 +217,7 @@ struct OnboardingView: View {
         switch store.step {
         case .welcome: "Get Started"
         case .autoPaste: store.isAccessibilityTrusted ? "Continue" : "Not Now"
-        case .files: "Continue"
+        case .files: store.hasFullDiskAccess ? "Continue" : "Not Now"
         default: "Continue"
         }
     }

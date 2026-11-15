@@ -14,6 +14,9 @@ struct WorkspaceClient: Sendable {
     var openAccessibilitySettings: @Sendable () async -> Void
     var openAccessibilityDisplaySettings: @Sendable () async -> Void
     var openFullDiskAccessSettings: @Sendable () async -> Void
+    /// Whether Full Disk Access is on: the system's own privacy database can
+    /// only be opened with it, so a successful open is the answer.
+    var hasFullDiskAccess: @Sendable () -> Bool
     var haptic: @Sendable (NSHapticFeedbackManager.FeedbackPattern) async -> Void
     var confirm: @Sendable (_ title: String, _ message: String, _ confirmTitle: String) async -> Bool
     var terminate: @Sendable () async -> Void
@@ -47,6 +50,12 @@ extension WorkspaceClient: DependencyKey {
                 _ = NSWorkspace.shared.open(url)
             }
         },
+        hasFullDiskAccess: {
+            let fd = Darwin.open("/Library/Application Support/com.apple.TCC/TCC.db", O_RDONLY)
+            guard fd >= 0 else { return false }
+            close(fd)
+            return true
+        },
         haptic: { pattern in
             await MainActor.run { NSHapticFeedbackManager.defaultPerformer.perform(pattern, performanceTime: .now) }
         },
@@ -70,7 +79,7 @@ extension WorkspaceClient: DependencyKey {
 
     static let previewValue = WorkspaceClient(
         revealInFinder: { _ in }, open: { _ in }, openAccessibilitySettings: {}, openAccessibilityDisplaySettings: {}, openFullDiskAccessSettings: {},
-        haptic: { _ in }, confirm: { _, _, _ in true }, terminate: {}
+        hasFullDiskAccess: { true }, haptic: { _ in }, confirm: { _, _, _ in true }, terminate: {}
     )
 }
 

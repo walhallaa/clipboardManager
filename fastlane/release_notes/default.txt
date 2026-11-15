@@ -1,4 +1,6 @@
-Copy several images or files at once and each one now gets its own card, in the order you copied them.
-Type to search no longer drops your first letter, even when you type fast.
-Calendar items now use Calendar's real red.
+Copy several items at once and they stay together as one card, with a setting to keep them separate.
+Select several cards with Command-click or Shift-click to paste, copy or delete them together.
+Merge selected cards into one group with Command-M, or split a group back into separate items with Shift-Command-M.
+Quick Look shows every item in a group side by side.
+The welcome guide now shows when Full Disk Access is on and helps you finish turning on launch at login.
 Smaller fixes and polish.

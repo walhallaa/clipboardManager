@@ -46,6 +46,9 @@ struct HistoryFeature {
         var toast: Toast?
         /// Set by keyboard navigation so the strip centres the selection.
         var scrollTarget: UUID?
+        /// A card that a store round trip is about to add (merge, split): once the
+        /// reload brings it in, it gets the ring and is scrolled into view.
+        var pendingFocusID: UUID?
         var kindFilter: KindFilter = .all
         var previewID: UUID?
         var previewPayload: ClipboardPayload?
@@ -223,6 +226,8 @@ struct HistoryFeature {
         case copyAs(UUID)
         /// ⌘O on text with several links: pick one by number, or ↩ for all.
         case openLinks(UUID)
+        /// A merge big enough to be worth a second look before copying it all.
+        case confirmMerge(items: Int, pieces: Int, imageBytes: Int64)
 
         var takesText: Bool {
             switch self {
@@ -272,7 +277,8 @@ struct HistoryFeature {
         case selectAll
         case clearMarks
         case mergeMarked
-        case merged(IngestResult, count: Int)
+        case performMerge
+        case merged(IngestResult, sources: [UUID])
         case split(UUID)
         case splitFinished([IngestResult])
         case pasteMarked(plainText: Bool, dismiss: Bool)
@@ -332,6 +338,10 @@ struct HistoryFeature {
             case quit
         }
     }
+
+    /// Above either of these, merging asks first: every piece is copied.
+    static let mergeWarningPieces = 30
+    static let mergeWarningBytes: Int64 = 100 * 1024 * 1024
 
     private enum CancelID { case lifecycle, search, dismissal, toast, preview, previewResize, recent, hintFlash, entrance }
 
@@ -519,6 +529,14 @@ struct HistoryFeature {
                 state.markedIDs.formIntersection(items.map(\.id))
                 state.hasLoaded = true
                 state.selectionAnimated = false
+                // One reload only: if the card isn't in this view (filtered out), let it go.
+                let pending = state.pendingFocusID
+                state.pendingFocusID = nil
+                if let pending, state.items[id: pending] != nil {
+                    state.selectedID = pending
+                    state.scrollTarget = pending
+                    return .none
+                }
                 if let selected = state.selectedID, state.items[id: selected] != nil {
                     return .none
                 }
@@ -882,6 +900,9 @@ struct HistoryFeature {
                     } catch: { error, _ in
                         logger.error("Delete folder failed: \(error.localizedDescription)")
                     }
+                case .confirmMerge:
+                    state.dialog = nil
+                    return .send(.performMerge)
                 case .chooseFolder, .pasteAs, .copyAs, .openLinks:
                     // ↩ picks the first option in chooser dialogs.
                     return .send(.dialogOptionChosen(0))
@@ -1390,40 +1411,76 @@ struct HistoryFeature {
                         animated(.showToast("Select items to merge with ⌘-click", symbol: "square.stack"), .bouncy)
                     )
                 }
-                let ids = marked.map(\.id)
+                // Merging copies every piece (and its image files), so a big
+                // selection, usually from ⌘A, asks first.
+                let pieces = marked.flatMap { $0.isGroup ? $0.members : [$0] }
+                let imageBytes = pieces.filter { $0.kind == .image }.reduce(Int64(0)) { $0 + $1.byteCount }
+                if pieces.count > HistoryFeature.mergeWarningPieces || imageBytes > HistoryFeature.mergeWarningBytes {
+                    state.dialog = .confirmMerge(items: marked.count, pieces: pieces.count, imageBytes: imageBytes)
+                    state.isSearchFocused = false
+                    return .none
+                }
+                return .send(.performMerge)
+
+            case .performMerge:
+                let ids = state.markedItems.map(\.id)
+                guard ids.count > 1 else { return .none }
                 let folderID = state.activeScope.folderID
-                let count = marked.reduce(0) { $0 + max($1.members.count, 1) }
                 return .run { send in
                     let result = try await clipboardStore.merge(ids, folderID)
-                    await send(.merged(result, count: count), animation: .smooth(duration: 0.28))
+                    await send(.merged(result, sources: ids), animation: .smooth(duration: 0.28))
                 } catch: { error, _ in
                     logger.error("Merge failed: \(error.localizedDescription)")
                 }
 
-            case let .merged(result, count):
+            case let .merged(result, sources):
                 let id: UUID
+                let message: String
                 switch result {
-                case let .inserted(item): id = item.id
-                case let .touched(existing): id = existing
-                case .ignored: return .none
+                case let .inserted(item):
+                    id = item.id
+                    // Repeats among the picks are dropped quietly; only a merge that
+                    // makes nothing new says so (below).
+                    message = "Merged \(item.members.count) items into a group"
+                case let .touched(existing) where sources.contains(existing):
+                    // Everything picked is already inside that group: nothing new to make.
+                    state.clearMarks()
+                    state.selectedID = existing
+                    state.scrollTarget = nil
+                    state.pendingFocusID = existing
+                    return .merge(
+                        .send(.reload),
+                        .run { _ in await workspace.haptic(.generic) },
+                        animated(.showToast("Already in that group", symbol: "square.stack"), .bouncy)
+                    )
+                case let .touched(existing):
+                    // The same group is already saved: it moves to the front instead.
+                    id = existing
+                    message = "Already merged, moved that group to the front"
+                case .ignored:
+                    return .merge(
+                        .run { _ in await workspace.haptic(.generic) },
+                        animated(.showToast("These are all the same item", symbol: "square.stack"), .bouncy)
+                    )
                 }
                 state.clearMarks()
-                state.selectedID = id
-                state.scrollTarget = id
+                // The new group isn't in the list until the reload lands; focus it then.
+                state.scrollTarget = nil
+                state.pendingFocusID = id
                 state.recentID = id
-                var effects: [Effect<Action>] = [
+                // Members are copies that already carry their thumbnails, link
+                // titles and recognised text, so there is nothing to enrich.
+                return .merge(
                     .send(.reload),
                     .send(.reloadFolders),
                     .run { _ in await workspace.haptic(.levelChange) },
-                    animated(.showToast("Merged \(count) items into a group", symbol: "square.stack.fill"), .bouncy),
+                    animated(.showToast(message, symbol: "square.stack.fill"), .bouncy),
                     .run { send in
                         try await clock.sleep(for: .milliseconds(1600))
                         await send(.recentExpired(id), animation: .smooth)
                     }
-                    .cancellable(id: CancelID.recent, cancelInFlight: true),
-                ]
-                if case let .inserted(item) = result { effects.append(enrichment(for: item)) }
-                return .merge(effects)
+                    .cancellable(id: CancelID.recent, cancelInFlight: true)
+                )
 
             case let .split(id):
                 guard let item = state.items[id: id], item.isGroup else {
@@ -1448,16 +1505,22 @@ struct HistoryFeature {
                     }
                 }
                 guard !ids.isEmpty else { return .none }
+                // Pieces already in History are moved to the front, not saved twice.
+                let existing = results.filter { if case .touched = $0 { true } else { false } }.count
+                let message = switch existing {
+                case ids.count: "All \(ids.count) items were already in History"
+                default: "Split into \(ids.count) items"
+                }
                 // The pieces come back selected, ready to paste, merge again or delete.
                 state.markedIDs = Set(ids)
                 state.markAnchor = ids.last
-                state.selectedID = ids.last
-                state.scrollTarget = ids.last
+                state.scrollTarget = nil
+                state.pendingFocusID = ids.last
                 return .merge(
                     .send(.reload),
                     .send(.reloadFolders),
                     .run { _ in await workspace.haptic(.levelChange) },
-                    animated(.showToast("Split into \(ids.count) items", symbol: "square.stack.3d.down.right"), .bouncy)
+                    animated(.showToast(message, symbol: "square.stack.3d.down.right"), .bouncy)
                 )
 
             case let .pasteMarked(plainText, dismiss):

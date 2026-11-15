@@ -177,6 +177,14 @@ extension SharedReaderKey where Self == AppStorageKey<Int>.Default {
     }
 }
 
+extension SharedReaderKey where Self == AppStorageKey<Int>.Default {
+    /// The guide step that was open last. Turning on Full Disk Access asks to
+    /// quit and reopen the app, so the guide picks up where it was.
+    static var onboardingStep: Self {
+        Self[.appStorage("onboardingStep"), default: 0]
+    }
+}
+
 extension SharedReaderKey where Self == AppStorageKey<Bool>.Default {
     /// Set when the welcome guide is finished or skipped, so it shows once.
     static var hasCompletedOnboarding: Self {

@@ -818,6 +818,17 @@ struct HistoryView: View {
                 onOption: { store.send(.dialogOptionChosen($0)) },
                 onCancel: { store.send(.dialogCancelled) }
             )
+        case let .confirmMerge(items, pieces, imageBytes):
+            let size = imageBytes > 0
+                ? " Their images take \(imageBytes.formatted(.byteCount(style: .file))), copied once more."
+                : ""
+            DialogView(
+                title: "Merge \(pieces) Items?",
+                message: "The \(items) selected cards hold \(pieces) pieces. The group gets its own copy of each, and the originals stay.\(size)",
+                symbol: "square.stack",
+                primary: .init(title: "Merge") { store.send(.dialogConfirmed(.primary)) },
+                onCancel: { store.send(.dialogCancelled) }
+            )
         }
     }
 
