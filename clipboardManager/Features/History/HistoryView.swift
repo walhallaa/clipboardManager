@@ -85,7 +85,9 @@ struct HistoryView: View {
             withAnimation(quickAnimation) { scrollID = target }
         }
         .onChange(of: store.isPresented) { _, presented in
-            if presented { scrollID = store.selectedID }
+            guard presented else { return }
+            scrollID = store.selectedID
+            announce("Clipboard history, \(store.items.count) \(store.items.count == 1 ? "item" : "items")")
         }
     }
 
@@ -134,10 +136,11 @@ struct HistoryView: View {
                 .frame(height: PanelMetrics.toolbarHeight)
             cardStrip
                 .frame(height: PanelMetrics.stripHeight)
-                .opacity(store.dialog == nil && !store.isPaletteOpen ? 1 : 0.3)
-                .allowsHitTesting(store.dialog == nil && !store.isPaletteOpen)
+                .opacity(!store.isOverlayOpen ? 1 : 0.3)
+                .allowsHitTesting(!store.isOverlayOpen)
                 .overlay { dialogOverlay }
                 .overlay { paletteOverlay }
+                .overlay { editorOverlay }
         }
         .padding(.top, PanelMetrics.topInset)
         .padding(.bottom, PanelMetrics.bottomInset)
@@ -146,16 +149,15 @@ struct HistoryView: View {
         .animation(.easeOut(duration: 0.22), value: store.previewID != nil)
         .animation(quickAnimation, value: store.dialog)
         .animation(quickAnimation, value: store.isPaletteOpen)
+        .animation(quickAnimation, value: store.editor == nil)
+        .animation(quickAnimation, value: store.writing == nil)
         // The panel is a transient window with no title bar, so nothing tells a
         // screen reader it opened or what changed inside it. These do.
-        .onChange(of: store.isPresented) { _, presented in
-            guard presented else { return }
-            announce("Clipboard history, \(store.items.count) \(store.items.count == 1 ? "item" : "items")")
-        }
         .onChange(of: store.toast?.id) { _, _ in
             if let toast = store.toast { announce(toast.text) }
         }
-        .onChange(of: store.searchText) { _, query in
+        // Once the list has caught up with the typing, so the count is the right one.
+        .onChange(of: store.loadedSearch) { _, query in
             guard !query.isEmpty else { return }
             let count = store.items.count
             announce("\(count) \(count == 1 ? "result" : "results") for \(query)")
@@ -202,9 +204,9 @@ struct HistoryView: View {
     }
 
     private static var commandHints: [(key: String, label: String)] { [
-        ("⌘K", "Commands"), ("⌘1–9", "Paste #"), ("⌘D", "Item Action"), ("⇧⌘D", "2nd Action"), ("⌘C", "Copy"), ("⌘T", "Paste As"), ("⌘P", "Pin"), ("⌘L", "Sensitive"),
+        ("⌘K", "Commands"), ("⌘1–9", "Paste #"), ("⌘D", "Item Action"), ("⇧⌘D", "2nd Action"), ("⌘J", "Queue"), ("⌘B", "Snippets"), ("⌘I", "Writing Tools"), ("⌘C", "Copy"), ("⌘T", "Paste As"), ("⌘P", "Pin"), ("⌘L", "Sensitive"),
         ("⌘S", "Save to Folder"), ("⌘F", "Search"), (KeyboardLayout.scopeKeysLabel, "Folders"), ("⌘O", "Open"),
-        ("⌘E", "Reveal"), ("⌘N", "New Folder"), ("⌥⌘C", "Copy Path"), ("⇧⌘R", "Show in Finder"),
+        ("⌘E", "Reveal"), ("⌘N", "New Folder"), ("⌥⌘C", "Copy Path"), ("⇧⌘R", "Show in Finder"), ("⇧⌘E", "Edit"),
         ("⌘-click", "Select"), ("⌘M", "Merge"), ("⇧⌘M", "Split"), ("⌘A", "Select All"),
         ("⇧⌘P", "Pause"), ("⌘\(KeyboardLayout.settingsKeyCharacter)", "Settings"),
     ] }
@@ -289,6 +291,7 @@ struct HistoryView: View {
             if count > 1 {
                 hint("↩", "Paste Together")
                 hint("⌘C", "Copy Together")
+                hint("⌘J", "Queue")
                 hint("⌘M", "Merge")
             }
             hint("⌫", "Delete")
@@ -668,7 +671,7 @@ struct HistoryView: View {
         let dragMode = store.dragMode
         let reduceMotion = reduceMotion
         let staggered = store.isEntering
-        let interactionEnabled = store.dialog == nil
+        let interactionEnabled = !store.isOverlayOpen
         let sensitiveLifetime = store.sensitiveLifetime
         let folders = Array(store.folders)
         // Only History mixes in folder items (as search results), so only it badges them.
@@ -723,6 +726,7 @@ struct HistoryView: View {
         if store.isPaletteOpen, store.dialog == nil {
             CommandPaletteView(
                 query: $store.paletteQuery,
+                mode: store.paletteMode,
                 results: store.paletteResults,
                 selection: store.paletteSelection,
                 onRun: { store.send(.paletteRun($0)) }
@@ -732,9 +736,32 @@ struct HistoryView: View {
     }
 
     @ViewBuilder
+    private var editorOverlay: some View {
+        if let editor = store.editor {
+            ItemEditorView(
+                text: Binding(get: { editor.text }, set: { store.send(.binding(.set(\.editor, .init(itemID: editor.itemID, text: $0)))) }),
+                onSave: { store.send(.editorSaveTapped) },
+                onCancel: { store.send(.keyCommand(.escape)) }
+            )
+            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+        } else if let writing = store.writing {
+            WritingResultView(
+                writing: writing,
+                triesLeft: store.isPro ? nil : max(0, ProLimits.writingUses - store.writingUses),
+                onPaste: { store.send(.pasteText(writing.text)) },
+                onCopy: { store.send(.keyCommand(.copyOnly)) },
+                onClose: { store.send(.writingClosed, animation: quickAnimation) }
+            )
+            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+        }
+    }
+
+    @ViewBuilder
     private var dialogOverlay: some View {
         if let dialog = store.dialog {
             dialogView(for: dialog)
+                // Each blank of a snippet is a fresh dialog, so its field takes focus again.
+                .id(dialog)
                 .transition(.opacity.combined(with: .scale(scale: 0.96)))
         }
     }
@@ -772,7 +799,8 @@ struct HistoryView: View {
                 title: "Delete “\(folder?.name ?? "Folder")”?",
                 message: count == 0
                     ? "The folder is empty."
-                    : "It holds \(count) item\(count == 1 ? "" : "s"). Move them back to History, or delete them together with the folder.",
+                    : "It holds \(count) item\(count == 1 ? "" : "s"). Move them back to History, or delete them together with the folder."
+                        + (store.retention.maxCount.map { " History keeps the newest \($0), so pin anything you can't lose." } ?? ""),
                 symbol: "trash",
                 primary: .init(title: count == 0 ? "Delete Folder" : "Move to History", isDestructive: count == 0) {
                     store.send(.dialogConfirmed(.primary))
@@ -818,6 +846,27 @@ struct HistoryView: View {
                 onOption: { store.send(.dialogOptionChosen($0)) },
                 onCancel: { store.send(.dialogCancelled) }
             )
+        case let .fillSnippet(question, step, count):
+            let isLast = step == count - 1
+            DialogView(
+                title: question,
+                message: count > 1 ? "\(store.snippetFill?.snippet.displayTitle ?? "Snippet"), \(step + 1) of \(count)" : store.snippetFill?.snippet.displayTitle,
+                symbol: "text.quote",
+                text: $store.dialogText,
+                placeholder: question,
+                primary: .init(title: isLast ? "Paste" : "Next") { store.send(.dialogConfirmed(.primary)) },
+                onCancel: { store.send(.dialogCancelled) }
+            )
+        case .nameSnippet:
+            DialogView(
+                title: "Save as Snippet",
+                message: "Paste it any time with ⌘B. Edit it in Settings to add dates or blanks to fill in.",
+                symbol: "text.badge.plus",
+                text: $store.dialogText,
+                placeholder: "Snippet name",
+                primary: .init(title: "Save") { store.send(.dialogConfirmed(.primary)) },
+                onCancel: { store.send(.dialogCancelled) }
+            )
         case let .confirmMerge(items, pieces, imageBytes):
             let size = imageBytes > 0
                 ? " Their images take \(imageBytes.formatted(.byteCount(style: .file))), copied once more."
@@ -857,6 +906,7 @@ struct HistoryView: View {
             pasteMarked: { store.send(.pasteMarked(plainText: false, dismiss: true)) },
             deleteMarked: { store.send(.deleteMarked, animation: .smooth(duration: 0.25)) },
             split: { store.send(.split(id)) },
+            run: { store.send(.runOnItem(id, $0)) },
             payload: { [clipboardStore] in try? await clipboardStore.payload(id) },
             // A group drags with its first picture, if it has one.
             thumbnailURL: (item.thumbnailPath ?? item.members.lazy.compactMap(\.thumbnailPath).first).map(clipboardStore.thumbnailURL),

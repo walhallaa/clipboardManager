@@ -59,12 +59,32 @@ enum SensitiveContent {
     static func detect(in rawText: String) -> SensitiveMatch? {
         let text = String(rawText.prefix(scanLimit))
         if let match = detectPrivateKey(text) { return match }
-        if let match = detectAPIKey(text) { return match }
-        if let match = detectCard(text) { return match }
-        if let match = detectIBAN(text) { return match }
-        if let match = detectCredential(text) { return match }
+        // Every secret is masked, not only the first one found; that one names the item.
+        var masked = text
+        let found = [maskAPIKeys, maskCards, maskIBANs, maskCredentials].compactMap { $0(&masked) }
+        if let first = found.first {
+            return SensitiveMatch(kind: first.kind, masked: TextClassifier.preview(for: masked), detail: first.detail)
+        }
         if let match = detectPassword(text) { return match }
         return nil
+    }
+
+    private typealias Found = (kind: SensitiveKind, detail: String?)
+
+    /// Replaces each match `replacement` accepts, and returns the first one's detail.
+    private static func mask(
+        _ pattern: String, in text: inout String, group: Int = 0,
+        _ replacement: (String) -> (masked: String, detail: String?)?
+    ) -> (first: Bool, detail: String?) {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return (false, nil) }
+        var first: (Bool, String?) = (false, nil)
+        // Back to front, so earlier ranges stay valid.
+        for match in regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+            guard let range = Range(match.range(at: group), in: text), let result = replacement(String(text[range])) else { continue }
+            text.replaceSubrange(range, with: result.masked)
+            first = (true, result.detail)
+        }
+        return first
     }
 
     /// The masked preview for an item the user marked sensitive by hand.
@@ -137,17 +157,12 @@ enum SensitiveContent {
         (#"\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*"#, "Bearer token"),
     ]
 
-    private static func detectAPIKey(_ text: String) -> SensitiveMatch? {
-        for entry in apiKeyPatterns {
-            guard let regex = try? NSRegularExpression(pattern: entry.pattern),
-                  let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-                  let range = Range(match.range, in: text)
-            else { continue }
-            let token = String(text[range])
-            let masked = text.replacingCharacters(in: range, with: maskToken(token))
-            return SensitiveMatch(kind: .apiKey, masked: TextClassifier.preview(for: masked), detail: entry.label)
+    private static func maskAPIKeys(_ text: inout String) -> Found? {
+        var label: String?
+        for entry in apiKeyPatterns where mask(entry.pattern, in: &text, { (maskToken($0), nil) }).first {
+            label = label ?? entry.label
         }
-        return nil
+        return label.map { (.apiKey, $0) }
     }
 
     private static func maskToken(_ token: String) -> String {
@@ -159,18 +174,13 @@ enum SensitiveContent {
 
     // MARK: - Payment cards
 
-    private static func detectCard(_ text: String) -> SensitiveMatch? {
-        guard let regex = try? NSRegularExpression(pattern: #"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)"#) else { return nil }
-        let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
-        for match in matches {
-            guard let range = Range(match.range, in: text) else { continue }
-            let raw = String(text[range])
+    private static func maskCards(_ text: inout String) -> Found? {
+        let result = mask(#"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)"#, in: &text) { raw in
             let digits = raw.filter(\.isNumber)
-            guard (13...19).contains(digits.count), luhnValid(digits), let brand = cardBrand(digits) else { continue }
-            let masked = text.replacingCharacters(in: range, with: "•••• •••• •••• \(digits.suffix(4))")
-            return SensitiveMatch(kind: .creditCard, masked: TextClassifier.preview(for: masked), detail: brand)
+            guard (13...19).contains(digits.count), luhnValid(digits), let brand = cardBrand(digits) else { return nil }
+            return ("•••• •••• •••• \(digits.suffix(4))", brand)
         }
-        return nil
+        return result.first ? (.creditCard, result.detail) : nil
     }
 
     static func luhnValid(_ digits: String) -> Bool {
@@ -200,18 +210,13 @@ enum SensitiveContent {
 
     // MARK: - IBAN
 
-    private static func detectIBAN(_ text: String) -> SensitiveMatch? {
-        guard let regex = try? NSRegularExpression(pattern: #"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?\b"#) else { return nil }
-        let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
-        for match in matches {
-            guard let range = Range(match.range, in: text) else { continue }
-            let raw = String(text[range])
+    private static func maskIBANs(_ text: inout String) -> Found? {
+        let result = mask(#"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?\b"#, in: &text) { raw in
             let compact = raw.replacingOccurrences(of: " ", with: "")
-            guard (15...34).contains(compact.count), ibanValid(compact) else { continue }
-            let masked = text.replacingCharacters(in: range, with: "\(compact.prefix(2))•• •••• •••• \(compact.suffix(4))")
-            return SensitiveMatch(kind: .iban, masked: TextClassifier.preview(for: masked), detail: String(compact.prefix(2)))
+            guard (15...34).contains(compact.count), ibanValid(compact) else { return nil }
+            return ("\(compact.prefix(2))•• •••• •••• \(compact.suffix(4))", String(compact.prefix(2)))
         }
-        return nil
+        return result.first ? (.iban, result.detail) : nil
     }
 
     static func ibanValid(_ iban: String) -> Bool {
@@ -234,17 +239,12 @@ enum SensitiveContent {
 
     // MARK: - Credential lines
 
-    private static func detectCredential(_ text: String) -> SensitiveMatch? {
-        guard let regex = try? NSRegularExpression(
-            pattern: #"(?im)^\s*(?:[\w.-]*(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key)[\w.-]*)\s*[:=]\s*["']?(\S+)"#
-        ) else { return nil }
-        let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
-        guard !matches.isEmpty else { return nil }
-        var masked = text
-        for match in matches.reversed() {
-            guard match.numberOfRanges > 1, let valueRange = Range(match.range(at: 1), in: masked) else { continue }
-            masked.replaceSubrange(valueRange, with: "••••••••")
+    private static func maskCredentials(_ text: inout String) -> Found? {
+        let pattern = #"(?im)^\s*(?:export\s+)?(?:[\w.-]*(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key)[\w.-]*)\s*[:=]\s*["']?(\S+)"#
+        let result = mask(pattern, in: &text, group: 1) { value in
+            // Already masked as a key above, which shows a little more.
+            value.contains("••••") ? nil : ("••••••••", nil)
         }
-        return SensitiveMatch(kind: .credential, masked: TextClassifier.preview(for: masked), detail: nil)
+        return result.first ? (.credential, nil) : nil
     }
 }

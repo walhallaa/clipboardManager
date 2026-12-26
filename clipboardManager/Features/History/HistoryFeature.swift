@@ -43,7 +43,14 @@ struct HistoryFeature {
         var isPaletteOpen = false
         var paletteQuery = ""
         var paletteSelection = 0
+        var paletteMode: PaletteMode = .commands
+        var editor: Editor?
+        var writing: Writing?
+        /// A snippet whose blanks are being asked for, one dialog at a time.
+        var snippetFill: SnippetFill?
         var toast: Toast?
+        /// The search the current list answers (for VoiceOver's result count).
+        var loadedSearch = ""
         /// Set by keyboard navigation so the strip centres the selection.
         var scrollTarget: UUID?
         /// A card that a store round trip is about to add (merge, split): once the
@@ -92,6 +99,32 @@ struct HistoryFeature {
         @Shared(.showShortcutHints) var showShortcutHints
         @Shared(.capturePaused) var capturePaused
         @Shared(.availableUpdate) var availableUpdate
+        @Shared(.isPro) var isPro
+        @Shared(.writingUses) var writingUses
+        @Shared(.snippets) var snippets
+        @Shared(.ignoredApps) var ignoredApps
+
+        /// Something floats over the strip and takes the keyboard.
+        var isOverlayOpen: Bool { dialog != nil || isPaletteOpen || editor != nil || writing != nil }
+
+        mutating func closeOverlays() {
+            isPaletteOpen = false
+            paletteQuery = ""
+            paletteSelection = 0
+            paletteMode = .commands
+            editor = nil
+            writing = nil
+            snippetFill = nil
+            dialog = nil
+            dialogText = ""
+        }
+
+        mutating func openPalette(_ mode: PaletteMode) {
+            closeOverlays()
+            paletteMode = mode
+            isPaletteOpen = true
+            isSearchFocused = false
+        }
 
         var isSearchExpanded: Bool { isSearchFocused || !searchText.isEmpty }
 
@@ -118,7 +151,7 @@ struct HistoryFeature {
         var selectedIndex: Int? { selectedID.flatMap { items.index(id: $0) } }
         var selectedItem: ClipboardItem? { selectedID.flatMap { items[id: $0] } }
         var paletteResults: [PaletteCommand] {
-            CommandCatalog.matching(paletteQuery, in: CommandCatalog.commands(for: self))
+            CommandCatalog.matching(paletteQuery, in: CommandCatalog.commands(for: self, mode: paletteMode))
         }
         var currentFolder: ClipboardFolder? { activeScope.folderID.flatMap { folders[id: $0] } }
         var scopeTitle: String { currentFolder?.name ?? "History" }
@@ -144,7 +177,8 @@ struct HistoryFeature {
                 return options
             case .pasteAs:
                 return [DialogOption(id: 0, title: "Plain Text", symbol: "textformat")]
-                    + TextTransform.allCases.enumerated().map { DialogOption(id: $0.offset + 1, title: $0.element.title, symbol: $0.element.symbol) }
+                    + TextTransform.basic.enumerated().map { DialogOption(id: $0.offset + 1, title: $0.element.title, symbol: $0.element.symbol) }
+                    + [DialogOption(id: TextTransform.basic.count + 1, title: "More Transforms…", symbol: "ellipsis.circle")]
             case .copyAs:
                 return ColorFormat.allCases.enumerated().map { DialogOption(id: $0.offset, title: $0.element.title, symbol: "swatchpalette") }
             case let .openLinks(itemID):
@@ -195,6 +229,33 @@ struct HistoryFeature {
         var symbol: String
     }
 
+    enum PaletteMode: Equatable, Sendable {
+        case commands, snippets, transforms, writing
+    }
+
+    struct Editor: Equatable, Sendable {
+        var itemID: UUID
+        var text: String
+    }
+
+    struct Writing: Equatable, Sendable {
+        enum Phase: Equatable, Sendable {
+            case working, done
+            case failed(String)
+        }
+        var tool: WritingTool
+        var itemID: UUID
+        var text = ""
+        var phase: Phase = .working
+    }
+
+    struct SnippetFill: Equatable, Sendable {
+        var snippet: Snippet
+        var questions: [String]
+        var answers: [String: String] = [:]
+        var step = 0
+    }
+
     struct DialogOption: Equatable, Sendable, Identifiable {
         var id: Int
         var title: String
@@ -217,7 +278,7 @@ struct HistoryFeature {
         static let plain = PasteOptions(plainText: true)
     }
 
-    enum Dialog: Equatable, Sendable {
+    enum Dialog: Hashable, Sendable {
         case newFolder(thenAdd: UUID?)
         case renameFolder(UUID)
         case deleteFolder(UUID)
@@ -228,10 +289,13 @@ struct HistoryFeature {
         case openLinks(UUID)
         /// A merge big enough to be worth a second look before copying it all.
         case confirmMerge(items: Int, pieces: Int, imageBytes: Int64)
+        /// One blank of a snippet; the step makes each blank a dialog of its own.
+        case fillSnippet(question: String, step: Int, count: Int)
+        case nameSnippet(UUID)
 
         var takesText: Bool {
             switch self {
-            case .newFolder, .renameFolder: true
+            case .newFolder, .renameFolder, .fillSnippet, .nameSnippet: true
             default: false
             }
         }
@@ -322,6 +386,21 @@ struct HistoryFeature {
         case panelEvent(PanelEvent)
         case paletteRun(PaletteCommand)
         case paletteClosed
+        /// The context menu's way in: select the card, then run the command on it.
+        case runOnItem(UUID, PaletteCommand.Kind)
+        case pasteText(String)
+        case runSnippet(UUID)
+        case finishSnippet(Snippet, answers: [String: String])
+        case editorOpened(UUID, String)
+        case editorSaveTapped
+        case writingStarted(WritingTool, UUID)
+        case writingUpdated(String)
+        case writingFinished
+        case writingFailed(String)
+        case writingClosed
+        case ignoreApp(SourceApp)
+        /// iCloud changed the history underneath the panel.
+        case synced(inserted: [ClipboardItem])
         case pruneTick
         case pruned([UUID])
         case clearAllTapped
@@ -336,6 +415,11 @@ struct HistoryFeature {
         enum Delegate: Equatable {
             case openSettings(SettingsFeature.State.Section?)
             case quit
+            case queue([UUID])
+            case collect
+            /// Copied outside Mahmut and now in History (for the paste queue).
+            case captured(UUID)
+            case showPaywall(ProFeature?)
         }
     }
 
@@ -343,7 +427,7 @@ struct HistoryFeature {
     static let mergeWarningPieces = 30
     static let mergeWarningBytes: Int64 = 100 * 1024 * 1024
 
-    private enum CancelID { case lifecycle, search, dismissal, toast, preview, previewResize, recent, hintFlash, entrance }
+    private enum CancelID { case lifecycle, search, dismissal, toast, preview, previewResize, recent, hintFlash, entrance, writing }
 
     @Dependency(\.clipboardStore) var clipboardStore
     @Dependency(\.clipboardMonitor) var monitor
@@ -352,6 +436,7 @@ struct HistoryFeature {
     @Dependency(\.workspace) var workspace
     @Dependency(\.linkMetadata) var linkMetadata
     @Dependency(\.textRecognition) var textRecognition
+    @Dependency(\.writingTools) var writingTools
     @Dependency(\.continuousClock) var clock
 
     var body: some ReducerOf<Self> {
@@ -380,19 +465,33 @@ struct HistoryFeature {
                 let maxAgeHours = state.$maxAgeHours
                 let sensitiveMaxAge = state.$sensitiveMaxAgeMinutes
                 let groupMultiCopies = state.$groupMultiCopies
+                let ignoredApps = state.$ignoredApps
                 return .merge(
                     .run { send in
-                        try await clipboardStore.prepare()
+                        let backup = try await clipboardStore.prepare()
                         await send(.reload)
                         await send(.reloadFolders)
                         await send(.pruneTick)
+                        if let backup {
+                            await workspace.inform(
+                                "Your history file was damaged",
+                                "Mahmut started a new history and kept the old one in “\(backup.lastPathComponent)”."
+                            )
+                            await workspace.revealInFinder(backup)
+                        }
                     } catch: { error, _ in
                         logger.error("Store preparation failed: \(error.localizedDescription)")
+                        await workspace.inform(
+                            "Mahmut couldn't open your history",
+                            "Nothing was deleted. Check that your Mac has free disk space, then open Mahmut again.\n\n\(error.localizedDescription)"
+                        )
                     },
                     .run { send in
                         for await snapshot in monitor.changes({ groupMultiCopies.wrappedValue }) {
                             // Paused: ignore everything except the app's own writes (so pasting still bumps items).
                             if capturePaused.wrappedValue, snapshot.ownMarkerID == nil { continue }
+                            if snapshot.ownMarkerID == nil, let bundleID = snapshot.source.bundleID,
+                               ignoredApps.wrappedValue[id: bundleID] != nil { continue }
                             do {
                                 let options = IngestOptions(
                                     ignoreConcealed: ignoreConcealed.wrappedValue,
@@ -400,6 +499,13 @@ struct HistoryFeature {
                                 )
                                 let result = try await clipboardStore.ingest(snapshot, options)
                                 await send(.ingested(result), animation: .smooth(duration: 0.28))
+                                if snapshot.ownMarkerID == nil {
+                                    switch result {
+                                    case let .inserted(item): await send(.delegate(.captured(item.id)))
+                                    case let .touched(id): await send(.delegate(.captured(id)))
+                                    case .ignored: break
+                                    }
+                                }
                             } catch {
                                 logger.error("Ingest failed: \(error.localizedDescription)")
                             }
@@ -429,6 +535,11 @@ struct HistoryFeature {
                 return state.isPresented ? .send(.dismiss(.userDismissed)) : .send(.present)
 
             case .present:
+                // Still filtered from last time: don't offer an old match as the newest item.
+                if !state.searchText.isEmpty || state.kindFilter != .all {
+                    state.items = []
+                    state.hasLoaded = false
+                }
                 state.searchText = ""
                 state.isSearchFocused = false
                 state.flashID = nil
@@ -442,7 +553,7 @@ struct HistoryFeature {
                 state.previewFailed = false
                 state.previewZoomed = false
                 state.previewRevealed = false
-                state.dialog = nil
+                state.closeOverlays()
                 state.clearMarks()
                 state.selectionAnimated = false
                 state.selectedID = state.items.first?.id
@@ -475,18 +586,17 @@ struct HistoryFeature {
                 state.isEntering = false
                 state.isSearchFocused = false
                 state.modifierHint = .none
-                state.isPaletteOpen = false
-                state.paletteQuery = ""
+                state.closeOverlays()
                 state.previewID = nil
                 state.previewPayload = nil
                 state.previewPayloadID = nil
                 state.previewFailed = false
                 state.previewZoomed = false
                 state.previewRevealed = false
-                state.dialog = nil
                 let simulate = reason == .pasted && state.autoPaste
                 return .merge(
                     .cancel(id: CancelID.previewResize),
+                    .cancel(id: CancelID.writing),
                     .run { send in
                         try await clock.sleep(for: .milliseconds(200))
                         await panel.hide()
@@ -502,7 +612,10 @@ struct HistoryFeature {
             case .dismissalDidFinish:
                 state.flashID = nil
                 state.searchText = ""
-                return .none
+                state.kindFilter = .all
+                state.selectedID = nil
+                // So the next opening starts from the full, current list.
+                return .send(.reload)
 
             // MARK: Loading
 
@@ -528,6 +641,7 @@ struct HistoryFeature {
                 state.items = IdentifiedArray(uniqueElements: items)
                 state.markedIDs.formIntersection(items.map(\.id))
                 state.hasLoaded = true
+                state.loadedSearch = state.searchText
                 state.selectionAnimated = false
                 // One reload only: if the card isn't in this view (filtered out), let it go.
                 let pending = state.pendingFocusID
@@ -562,7 +676,7 @@ struct HistoryFeature {
                 return .none
 
             case let .ingested(.inserted(item)):
-                guard state.activeScope == .history else { return .send(.pruneTick) }
+                guard state.activeScope == .history else { return .merge(.send(.pruneTick), enrichment(for: item)) }
                 if state.isSearching { return .merge(.send(.reload), enrichment(for: item)) }
                 guard state.kindFilter.matches(item) else { return .merge(.send(.pruneTick), enrichment(for: item)) }
                 let insertIndex = state.items.firstIndex { !$0.isPinned } ?? state.items.endIndex
@@ -611,7 +725,9 @@ struct HistoryFeature {
                 if state.items[id: item.id] != nil {
                     var updated = item
                     updated.members = state.items[id: item.id]?.members ?? item.members
+                    let moved = state.items[id: item.id]?.timestamp != item.timestamp
                     state.items[id: item.id] = updated
+                    if moved { state.resort() }
                 }
                 if state.previewID == item.id { return loadPreview(item.id) }
                 return .none
@@ -623,6 +739,9 @@ struct HistoryFeature {
 
             case let .paste(id, options):
                 guard state.items[id: id] != nil else { return .none }
+                if options.transform?.isPro == true, !state.isPro {
+                    return .send(.delegate(.showPaywall(.transforms)))
+                }
                 state.selectedID = id
                 state.selectionAnimated = true
                 state.flashID = id
@@ -633,7 +752,7 @@ struct HistoryFeature {
                         payload.richText = nil
                     } else if let transform = options.transform {
                         guard let text = payload.text, let transformed = transform.apply(to: text) else {
-                            await send(.showToast("Not valid JSON", symbol: "exclamationmark.triangle.fill"), animation: .bouncy)
+                            await send(.showToast(transform.failureMessage, symbol: "exclamationmark.triangle.fill"), animation: .bouncy)
                             await send(.binding(.set(\.flashID, nil)))
                             return
                         }
@@ -690,6 +809,7 @@ struct HistoryFeature {
             case let .togglePin(id):
                 guard var item = state.items[id: id] else { return .none }
                 item.isPinned.toggle()
+                if !item.isPinned, item.folderID == nil { item.timestamp = Date() }
                 state.items[id: id] = item
                 state.resort()
                 state.scrollTarget = id
@@ -903,6 +1023,30 @@ struct HistoryFeature {
                 case .confirmMerge:
                     state.dialog = nil
                     return .send(.performMerge)
+                case let .fillSnippet(question, step, _):
+                    guard !text.isEmpty, var fill = state.snippetFill, fill.step == step else { return .none }
+                    fill.answers[question] = text
+                    fill.step += 1
+                    state.dialogText = ""
+                    if fill.step < fill.questions.count {
+                        state.snippetFill = fill
+                        state.dialog = .fillSnippet(question: fill.questions[fill.step], step: fill.step, count: fill.questions.count)
+                        return .none
+                    }
+                    state.dialog = nil
+                    state.snippetFill = nil
+                    return .send(.finishSnippet(fill.snippet, answers: fill.answers))
+                case let .nameSnippet(itemID):
+                    guard !text.isEmpty else { return .none }
+                    state.dialog = nil
+                    let snippets = state.$snippets
+                    return .run { send in
+                        guard let body = try await clipboardStore.payload(itemID)?.text else { return }
+                        snippets.withLock { _ = $0.append(Snippet(title: text, body: body)) }
+                        await send(.showToast("Saved to Snippets", symbol: "text.badge.plus"), animation: .bouncy)
+                    } catch: { error, _ in
+                        logger.error("Saving snippet failed: \(error.localizedDescription)")
+                    }
                 case .chooseFolder, .pasteAs, .copyAs, .openLinks:
                     // ↩ picks the first option in chooser dialogs.
                     return .send(.dialogOptionChosen(0))
@@ -929,7 +1073,11 @@ struct HistoryFeature {
                 case let .pasteAs(itemID):
                     state.dialog = nil
                     if index == 0 { return .send(.paste(itemID, .plain)) }
-                    let transforms = TextTransform.allCases
+                    let transforms = TextTransform.basic
+                    if index == transforms.count + 1 {
+                        state.openPalette(.transforms)
+                        return .none
+                    }
                     guard transforms.indices.contains(index - 1) else { return .none }
                     return .send(.paste(itemID, PasteOptions(transform: transforms[index - 1])))
                 case let .copyAs(itemID):
@@ -949,6 +1097,7 @@ struct HistoryFeature {
 
             case .dialogCancelled:
                 state.dialog = nil
+                state.snippetFill = nil
                 return .none
 
             case let .folderCreated(folder, thenAdd):
@@ -1117,6 +1266,24 @@ struct HistoryFeature {
                         return .none
                     }
                 }
+                if state.editor != nil {
+                    switch command {
+                    case .escape:
+                        state.editor = nil
+                        return .none
+                    case .confirm: return .send(.editorSaveTapped)
+                    default: return .none
+                    }
+                }
+                if let writing = state.writing {
+                    switch command {
+                    case .escape: return .send(.writingClosed, animation: .easeOut(duration: 0.15))
+                    case .confirm where writing.phase == .done: return .send(.pasteText(writing.text))
+                    case .copyOnly where writing.phase == .done:
+                        return .merge(.send(.copyText(writing.text, toast: "Copied")), .send(.writingClosed))
+                    default: return .none
+                    }
+                }
                 if state.isPaletteOpen {
                     switch command {
                     case .escape, .commandPalette:
@@ -1147,11 +1314,65 @@ struct HistoryFeature {
                 let flash = hintFlashEffect(for: command, state: &state)
                 switch command {
                 case .commandPalette:
-                    state.isPaletteOpen = true
-                    state.paletteQuery = ""
-                    state.paletteSelection = 0
+                    state.openPalette(.commands)
+                    return flash
+                case .snippets:
+                    state.openPalette(.snippets)
+                    return flash
+                case .writingTools:
+                    guard let item = state.selectedItem, item.canUseWritingTools else {
+                        return .merge(flash, .run { _ in await workspace.haptic(.generic) },
+                                      animated(.showToast("Writing Tools work on text", symbol: "wand.and.sparkles"), .bouncy))
+                    }
+                    state.openPalette(.writing)
+                    return flash
+                case .transforms:
+                    guard let item = state.selectedItem, item.kind == .text || item.kind == .url else { return flash }
+                    state.openPalette(.transforms)
+                    return flash
+                case .collect:
+                    return .merge(.send(.dismiss(.userDismissed)), .send(.delegate(.collect)))
+                case .queue:
+                    if state.markedIDs.count > 1 {
+                        let ids = state.markedItems.map(\.id)
+                        state.clearMarks()
+                        return .merge(flash, .send(.delegate(.queue(ids))), .send(.dismiss(.userDismissed)))
+                    }
+                    // Nothing here to line up yet: start with what's copied next.
+                    guard let id = state.selectedID else {
+                        return .merge(flash, .send(.dismiss(.userDismissed)), .send(.delegate(.collect)))
+                    }
+                    return .merge(
+                        flash,
+                        .send(.delegate(.queue([id]))),
+                        animated(.showToast("Added to the queue", symbol: "list.number"), .bouncy)
+                    )
+                case .saveSnippet:
+                    guard let item = state.selectedItem, item.kind == .text || item.kind == .url else { return flash }
+                    // Snippets are kept as plain text for good: no place for a password.
+                    guard !item.isSensitive else {
+                        return .merge(flash, animated(.showToast("Sensitive items can't be snippets", symbol: "lock.fill"), .bouncy))
+                    }
+                    guard state.isPro || state.snippets.count < ProLimits.snippets else {
+                        return .send(.delegate(.showPaywall(.snippets)))
+                    }
+                    state.closeOverlays()
+                    state.dialog = .nameSnippet(item.id)
+                    state.dialogTextPristine = false
                     state.isSearchFocused = false
                     return flash
+                case .edit:
+                    guard let item = state.selectedItem, [.text, .url, .color].contains(item.kind) else {
+                        return .merge(flash, .run { _ in await workspace.haptic(.generic) })
+                    }
+                    guard !item.isSensitive else {
+                        return .merge(flash, animated(.showToast("Sensitive items can't be edited", symbol: "lock.fill"), .bouncy))
+                    }
+                    let id = item.id
+                    return .merge(flash, .run { send in
+                        guard let text = try await clipboardStore.payload(id)?.text else { return }
+                        await send(.editorOpened(id, text), animation: .smooth(duration: 0.25))
+                    })
                 case .escape:
                     if state.isSearchFocused, !state.searchText.isEmpty {
                         state.searchText = ""
@@ -1184,7 +1405,7 @@ struct HistoryFeature {
                 case .first: return .send(.move(.first))
                 case .last: return .send(.move(.last))
                 case .deleteSelected:
-                    if state.isMarking { return .merge(flash, animated(.deleteMarked, .smooth(duration: 0.25))) }
+                    if state.markedIDs.count > 1 { return .merge(flash, animated(.deleteMarked, .smooth(duration: 0.25))) }
                     guard let id = state.selectedID else { return flash }
                     return .merge(flash, animated(.delete(id), .smooth(duration: 0.25)))
                 case .focusSearch:
@@ -1322,12 +1543,32 @@ struct HistoryFeature {
             case .paletteClosed:
                 state.isPaletteOpen = false
                 state.paletteQuery = ""
+                state.paletteMode = .commands
                 return .none
+
+            case let .runOnItem(id, kind):
+                guard state.items[id: id] != nil else { return .none }
+                state.selectedID = id
+                state.selectionAnimated = true
+                return .send(.paletteRun(PaletteCommand(id: "menu", title: "", symbol: "", kind: kind)))
 
             case let .paletteRun(command):
                 state.isPaletteOpen = false
                 state.paletteQuery = ""
+                state.paletteMode = .commands
                 switch command.kind {
+                case let .snippet(id):
+                    return .send(.runSnippet(id))
+                case .manageSnippets:
+                    return .send(.delegate(.openSettings(.snippets)))
+                case let .transform(transform):
+                    guard let id = state.selectedID else { return .none }
+                    return .send(.paste(id, PasteOptions(transform: transform)))
+                case let .writing(tool):
+                    guard let id = state.selectedID else { return .none }
+                    return .send(.writingStarted(tool, id), animation: .smooth(duration: 0.25))
+                case let .ignoreApp(app):
+                    return .send(.ignoreApp(app))
                 case let .key(key):
                     return .send(.keyCommand(key))
                 case let .scope(scope):
@@ -1339,6 +1580,114 @@ struct HistoryFeature {
                     guard let id = state.selectedID else { return .none }
                     return .send(.performSmartAction(id, action))
                 }
+
+            // MARK: Snippets, editing, writing tools, ignored apps
+
+            case let .pasteText(text):
+                return .run { send in
+                    // A fresh marker: what a snippet or rewrite produced isn't recorded.
+                    await paste.write(ClipboardPayload(kind: .text, text: text), UUID(), true)
+                    await workspace.haptic(.levelChange)
+                    await send(.dismiss(.pasted))
+                }
+
+            case let .runSnippet(id):
+                guard let snippet = state.snippets[id: id] else { return .none }
+                let questions = SnippetTemplate.questions(in: snippet.body)
+                guard let first = questions.first else { return .send(.finishSnippet(snippet, answers: [:])) }
+                state.snippetFill = SnippetFill(snippet: snippet, questions: questions)
+                state.dialogText = ""
+                state.dialogTextPristine = false
+                state.dialog = .fillSnippet(question: first, step: 0, count: questions.count)
+                return .none
+
+            case let .finishSnippet(snippet, answers):
+                return .run { send in
+                    let clipboard = await paste.currentText()
+                    await send(.pasteText(SnippetTemplate.render(snippet.body, answers: answers, clipboard: clipboard)))
+                }
+
+            case let .editorOpened(id, text):
+                guard state.isPresented, state.items[id: id] != nil else { return .none }
+                state.closeOverlays()
+                state.isSearchFocused = false
+                state.editor = Editor(itemID: id, text: text)
+                return .none
+
+            case .editorSaveTapped:
+                guard let editor = state.editor else { return .none }
+                guard !editor.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return .run { _ in await workspace.haptic(.generic) }
+                }
+                state.editor = nil
+                return .run { send in
+                    guard let updated = try await clipboardStore.updateText(editor.itemID, editor.text) else { return }
+                    await send(.itemUpdated(updated), animation: .smooth(duration: 0.25))
+                    await send(.showToast("Saved", symbol: "checkmark.circle.fill"), animation: .bouncy)
+                } catch: { error, send in
+                    logger.error("Edit failed: \(error.localizedDescription)")
+                    await send(.showToast("Couldn’t save the edit", symbol: "exclamationmark.triangle.fill"), animation: .bouncy)
+                }
+
+            case let .writingStarted(tool, id):
+                guard let item = state.items[id: id], item.canUseWritingTools else { return .none }
+                guard state.isPro || state.writingUses < ProLimits.writingUses else {
+                    return .send(.delegate(.showPaywall(.writing)))
+                }
+                state.closeOverlays()
+                state.isSearchFocused = false
+                state.writing = Writing(tool: tool, itemID: id)
+                if let problem = writingTools.availability().message {
+                    state.writing?.phase = .failed(problem)
+                    return .none
+                }
+                return .run { send in
+                    guard let text = try await clipboardStore.payload(id)?.text else {
+                        await send(.writingFailed("This item isn't there any more."))
+                        return
+                    }
+                    guard text.count <= WritingToolsClient.maxCharacters else {
+                        await send(.writingFailed("This text is too long for the on-device model. Try a shorter piece."))
+                        return
+                    }
+                    for try await partial in writingTools.run(tool, text) { await send(.writingUpdated(partial)) }
+                    await send(.writingFinished, animation: .smooth(duration: 0.2))
+                } catch: { error, send in
+                    logger.error("Writing tool failed: \(error.localizedDescription)")
+                    await send(.writingFailed("The on-device model couldn't work with this text."))
+                }
+                .cancellable(id: CancelID.writing, cancelInFlight: true)
+
+            case let .writingUpdated(text):
+                state.writing?.text = text
+                return .none
+
+            case .writingFinished:
+                guard var writing = state.writing else { return .none }
+                writing.text = writing.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                writing.phase = writing.text.isEmpty ? .failed("The on-device model had nothing to say about this text.") : .done
+                state.writing = writing
+                if writing.phase == .done, !state.isPro { state.$writingUses.withLock { $0 += 1 } }
+                return .none
+
+            case let .writingFailed(message):
+                state.writing?.phase = .failed(message)
+                return .none
+
+            case .writingClosed:
+                state.writing = nil
+                return .cancel(id: CancelID.writing)
+
+            case let .synced(inserted):
+                // Pictures and titles of the newest few; the rest catch up when used.
+                let bare = inserted.filter { ($0.kind == .url && $0.linkTitle == nil) || ($0.kind == .image && $0.preview.isEmpty) }
+                    .sorted { $0.timestamp > $1.timestamp }.prefix(12)
+                return .merge([.send(.reload), .send(.reloadFolders)] + bare.map(enrichment(for:)))
+
+            case let .ignoreApp(app):
+                guard let bundleID = app.bundleID else { return .none }
+                state.$ignoredApps.withLock { _ = $0.updateOrAppend(IgnoredApp(bundleID: bundleID, name: app.name)) }
+                return animated(.showToast("Copies from \(app.name) are ignored now", symbol: "nosign"), .bouncy)
 
             // MARK: Multi-selection, merge & split
 
@@ -1755,6 +2104,10 @@ struct HistoryFeature {
         case .merge: "⌘M"
         case .split: "⇧⌘M"
         case .selectAll: "⌘A"
+        case .queue: "⌘J"
+        case .snippets: "⌘B"
+        case .writingTools: "⌘I"
+        case .edit: "⇧⌘E"
         default: nil
         }
         guard let key else { return .none }

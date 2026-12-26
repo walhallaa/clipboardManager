@@ -151,6 +151,8 @@ final class CardInteractionView: NSView, NSDraggingSource, NSFilePromiseProvider
     // MARK: - Click & drag
 
     override func mouseDown(with event: NSEvent) {
+        // Control-click is a right click everywhere on the Mac.
+        if event.modifierFlags.contains(.control) { return rightMouseDown(with: event) }
         let point = convert(event.locationInWindow, from: nil)
         mouseDownPoint = point
         mouseDownControl = control(at: point)
@@ -258,11 +260,12 @@ final class CardInteractionView: NSView, NSDraggingSource, NSFilePromiseProvider
     /// Builds the pasteboard writer synchronously. Payloads come from a background
     /// context that never touches the main thread, so a short bounded wait is safe.
     private func makeWriters(for item: ClipboardItem) -> [any NSPasteboardWriting] {
-        let payload = fetchPayloadBlocking()
+        // Not there in time: no drag, rather than a card's shortened or masked preview.
+        guard let payload = fetchPayloadBlocking() else { return [] }
+        HeldFiles.shared.hold(payload)
         guard item.kind == .group else {
             return makeWriter(kind: item.kind, payload: payload, fallbackText: item.preview, timestamp: item.timestamp).map { [$0] } ?? []
         }
-        guard let payload else { return [] }
         if payload.members.allSatisfy({ [.text, .url, .color].contains($0.kind) }) {
             // Same as pasting: text fields only read one item, so a line per member.
             return PasteboardWriter.items(for: payload, plainText: true)

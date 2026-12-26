@@ -16,12 +16,17 @@ struct PasteClient: Sendable {
     var simulatePaste: @Sendable () async -> Bool
     var isAccessibilityTrusted: @Sendable () -> Bool
     var requestAccessibility: @Sendable () -> Void
+    /// The pasteboard's change count, to tell whether it still holds our last write.
+    var changeCount: @Sendable () async -> Int
+    /// Plain text on the clipboard right now (for a snippet's {clipboard}).
+    var currentText: @Sendable () async -> String?
 }
 
 extension PasteClient: DependencyKey {
     static let liveValue = PasteClient(
         write: { payload, markerID, plainText in
             await MainActor.run {
+                HeldFiles.shared.hold(payload)
                 let pasteboard = NSPasteboard.general
                 pasteboard.clearContents()
                 let items = PasteboardWriter.items(for: payload, plainText: plainText)
@@ -49,14 +54,18 @@ extension PasteClient: DependencyKey {
         requestAccessibility: {
             let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(options)
-        }
+        },
+        changeCount: { await MainActor.run { NSPasteboard.general.changeCount } },
+        currentText: { await MainActor.run { NSPasteboard.general.string(forType: .string) } }
     )
 
     static let previewValue = PasteClient(
         write: { _, _, _ in },
         simulatePaste: { true },
         isAccessibilityTrusted: { true },
-        requestAccessibility: {}
+        requestAccessibility: {},
+        changeCount: { 0 },
+        currentText: { nil }
     )
 }
 

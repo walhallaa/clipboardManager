@@ -52,6 +52,16 @@ It also reads what you copied. Paste a Swift function and it comes back syntax-c
 
 <img src="docs/media/search.gif" alt="Typing glass into the search field; the strip narrows from seven cards to the two that match, with the query highlighted in each" width="100%">
 
+**Copy a few things, then paste them in order.** Pick Collect Copies into a Queue from the menu bar and everything you copy lines up in a small card at the top of the screen. Or press ⌘J on cards you already have. Each ⌘V pastes the next one, so filling in a form stops being ten trips between two windows.
+
+**Text you'd otherwise retype.** ⌘B opens your snippets. Each one can carry today's date, a date a week out, whatever is on the clipboard, or a blank that asks you for a name before it pastes.
+
+**Rewrite it on the way through.** ⌘I fixes the spelling of what you copied, makes it shorter, friendlier or more professional, summarises it, drafts a reply or translates it. The model is Apple's and runs on your Mac, so the text never goes anywhere.
+
+## Mahmut Pro
+
+Everything above the queue has always been part of Mahmut and stays that way. The queue, snippets and Writing Tools can each be used a little without paying. Mahmut Pro takes the limits off and adds two more things: power transforms (links without tracking, sorted lines, Base64, camelCase and more) and iCloud Sync. It is one purchase, not a subscription, and it covers every Mac signed in to your Apple Account.
+
 ## FAQ
 
 <details>
@@ -68,7 +78,11 @@ The store can trail this repository by a review cycle. If you want the newest ve
 <summary><b>Does anything I copy leave my Mac?</b></summary>
 <br>
 
-No. History lives in a Core Data store inside the app's sandbox container and is never uploaded. The app makes exactly two kinds of network request, both optional and both switchable off in Settings: fetching the page title for a copied link (the fetch stops at 200 KB), and asking the App Store whether there's a newer version. That's the whole list. The app is sandboxed, and the only other things its entitlements ask for are read-only access to files you explicitly chose and the bookmarks to find them again.
+Not unless you turn on iCloud Sync. History lives in a Core Data store inside the app's sandbox container.
+
+iCloud Sync is off until you switch it on. It sends pins, folders and snippets (and the rest of your history, if you ask for that too) to your own private iCloud database, with the contents encrypted. Copied files stay on the Mac they came from, anything Mahmut recognises as sensitive is never synced, and we can't see any of it.
+
+Apart from that, the app makes three kinds of network request: fetching the page title for a copied link (it stops at 200 KB and can be switched off), asking the App Store whether there's a newer version (also switchable), and checking whether you own Mahmut Pro. That check goes through RevenueCat with a random ID and never includes anything you copied.
 
 </details>
 
@@ -142,7 +156,7 @@ Needs macOS 26 and Xcode 26. Open `clipboardManager.xcodeproj`, trust the Swift 
 xcodebuild -scheme clipboardManager -configuration Debug -skipMacroValidation build
 ```
 
-Two DEBUG-only environment variables are handy while working on it: `MAHMUT_SHOW_PANEL=1` opens the panel a second after launch so you don't need the hotkey, and `MAHMUT_RENDER_MARKETING=1` renders the screenshots and GIFs in this README from the real views with sample data. See [`docs/media/README.md`](docs/media/README.md) for how those were made.
+Three DEBUG-only environment variables are handy while working on it: `MAHMUT_SHOW_PANEL=1` opens the panel a second after launch so you don't need the hotkey, and `MAHMUT_RENDER_MARKETING=1` renders the screenshots and GIFs in this README from the real views with sample data. `MAHMUT_SELF_TEST=1` runs the built-in checks against temporary stores and exits. See [`docs/media/README.md`](docs/media/README.md) for how those were made.
 
 ## Say hi
 

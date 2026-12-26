@@ -4,6 +4,7 @@
 //
 
 import AppKit
+import HotKey
 import SwiftUI
 
 struct ShortcutRecorderView: View {
@@ -66,6 +67,8 @@ struct ShortcutRecorderView: View {
     private func installMonitor() {
         removeMonitor()
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            // Only keys typed into Settings: the panel has its own.
+            guard let window = event.window, window.styleMask.contains(.titled) else { return event }
             if event.keyCode == KeyboardLayout.escape {
                 onCancel()
                 return nil
@@ -75,7 +78,8 @@ struct ShortcutRecorderView: View {
                 .intersection(.deviceIndependentFlagsMask)
                 .subtracting([.capsLock, .function, .numericPad, .help])
             let spec = KeyboardShortcutSpec(keyCode: event.keyCode, modifiers: flags.rawValue)
-            guard spec.hasRequiredModifier else {
+            // A few keys (such as the extra one on ISO keyboards) can't be a global shortcut.
+            guard spec.hasRequiredModifier, Key(carbonKeyCode: UInt32(event.keyCode)) != nil else {
                 NSSound.beep()
                 rejected = true
                 Task { @MainActor in

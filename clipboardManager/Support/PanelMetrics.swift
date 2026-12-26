@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import Synchronization
 
 enum PanelMetrics {
     static let horizontalScreenInset: CGFloat = 18
@@ -22,7 +23,14 @@ enum PanelMetrics {
 
     static let toolbarHeight: CGFloat = 40
     static let hintBarHeight: CGFloat = 28
-    static let previewHeight: CGFloat = 320
+    /// Shorter on a small screen, so the sheet's header stays below the menu bar.
+    static var previewHeight: CGFloat { previewRoom.withLock { min(320, max(180, $0)) } }
+    private static let previewRoom = Mutex<CGFloat>(320)
+
+    /// Called with the usable height of the screen the panel opens on.
+    static func fit(screenHeight: CGFloat) {
+        previewRoom.withLock { $0 = screenHeight - bottomScreenInset - height - rowSpacing - 4 }
+    }
 
     static let rowSpacing: CGFloat = 12
     static let topInset: CGFloat = 14

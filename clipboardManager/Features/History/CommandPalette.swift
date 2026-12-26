@@ -14,6 +14,11 @@ struct PaletteCommand: Identifiable, Equatable, Sendable {
         case scope(HistoryScope)
         case saveTo(UUID)
         case smart(SmartAction)
+        case snippet(UUID)
+        case manageSnippets
+        case transform(TextTransform)
+        case writing(WritingTool)
+        case ignoreApp(SourceApp)
     }
 
     let id: String
@@ -22,10 +27,39 @@ struct PaletteCommand: Identifiable, Equatable, Sendable {
     var shortcut: String?
     /// Extra words that should find this command ("remove" finds Delete).
     var keywords = ""
+    /// Shows the Pro badge: running it opens the Pro window.
+    var needsPro = false
     let kind: Kind
 }
 
 enum CommandCatalog {
+    static func commands(for state: HistoryFeature.State, mode: HistoryFeature.PaletteMode) -> [PaletteCommand] {
+        switch mode {
+        case .commands: commands(for: state)
+        case .snippets: snippets(for: state)
+        case .transforms: TextTransform.allCases.map { transform($0, isPro: state.isPro) }
+        case .writing: WritingTool.allCases.map(writing)
+        }
+    }
+
+    private static func snippets(for state: HistoryFeature.State) -> [PaletteCommand] {
+        state.snippets.map { snippet in
+            .init(id: "snippet-\(snippet.id)", title: snippet.displayTitle, symbol: "text.quote",
+                  keywords: String(snippet.body.prefix(400)), kind: .snippet(snippet.id))
+        } + [.init(id: "manage-snippets", title: state.snippets.isEmpty ? "Write Your First Snippet…" : "Edit Snippets…",
+                   symbol: "square.and.pencil", keywords: "new add manage settings", kind: .manageSnippets)]
+    }
+
+    private static func transform(_ transform: TextTransform, isPro: Bool) -> PaletteCommand {
+        .init(id: "transform-\(transform.rawValue)", title: transform.title, symbol: transform.symbol,
+              keywords: "paste as transform", needsPro: transform.isPro && !isPro, kind: .transform(transform))
+    }
+
+    private static func writing(_ tool: WritingTool) -> PaletteCommand {
+        .init(id: "writing-\(tool.rawValue)", title: tool.title, symbol: tool.symbol,
+              keywords: "writing tools rewrite ai apple intelligence", kind: .writing(tool))
+    }
+
     static func commands(for state: HistoryFeature.State) -> [PaletteCommand] {
         var commands: [PaletteCommand] = []
 
@@ -34,6 +68,7 @@ enum CommandCatalog {
             commands += [
                 .init(id: "paste-marked", title: "Paste \(markedCount) Selected Items Together", symbol: "arrow.down.doc.fill", shortcut: "↩", keywords: "multiple all combine", kind: .key(.confirm(plainText: false))),
                 .init(id: "merge", title: "Merge \(markedCount) Selected Items", symbol: "square.stack.fill", shortcut: "⌘M", keywords: "group combine join stack", kind: .key(.merge)),
+                .init(id: "queue-marked", title: "Queue \(markedCount) Selected Items", symbol: "list.number", shortcut: "⌘J", keywords: "stack sequential one by one paste", kind: .key(.queue)),
                 .init(id: "copy-marked", title: "Copy \(markedCount) Selected Items Together", symbol: "doc.on.doc.fill", shortcut: "⌘C", keywords: "multiple all", kind: .key(.copyOnly)),
                 .init(id: "delete-marked", title: "Delete \(markedCount) Selected Items", symbol: "trash", shortcut: "⌫", keywords: "remove multiple", kind: .key(.deleteSelected)),
             ]
@@ -49,6 +84,18 @@ enum CommandCatalog {
                 .init(id: "preview", title: "Quick Look", symbol: "eye", shortcut: "space", keywords: "preview", kind: .key(.togglePreview)),
                 .init(id: "save", title: "Save to Folder…", symbol: "folder.badge.plus", shortcut: "⌘S", keywords: "move", kind: .key(.saveToFolder)),
             ]
+            if markedCount <= 1 {
+                commands.append(.init(id: "queue", title: "Add to Paste Queue", symbol: "list.number", shortcut: "⌘J", keywords: "stack sequential one by one", kind: .key(.queue)))
+            }
+            if !item.isSensitive, [.text, .url, .color].contains(item.kind) {
+                commands.append(.init(id: "edit", title: "Edit Text…", symbol: "pencil.line", shortcut: "⇧⌘E", keywords: "change modify", kind: .key(.edit)))
+            }
+            if item.canUseWritingTools {
+                commands.append(.init(id: "writing", title: "Writing Tools…", symbol: "wand.and.sparkles", shortcut: "⌘I", keywords: "rewrite summarize grammar translate ai apple intelligence", kind: .key(.writingTools)))
+            }
+            if !item.isSensitive, item.kind == .text || item.kind == .url {
+                commands.append(.init(id: "save-snippet", title: "Save as Snippet…", symbol: "text.badge.plus", shortcut: "⇧⌘B", keywords: "template reuse", kind: .key(.saveSnippet)))
+            }
             for folder in state.folders where folder.id != item.folderID {
                 commands.append(.init(id: "save-\(folder.id)", title: "Save to “\(folder.name)”", symbol: folder.symbol, keywords: "move folder", kind: .saveTo(folder.id)))
             }
@@ -98,6 +145,10 @@ enum CommandCatalog {
             commands.append(.init(id: "deselect", title: "Deselect All", symbol: "circle", shortcut: "esc", keywords: "clear selection", kind: .key(.escape)))
         }
 
+        commands += [
+            .init(id: "snippets", title: "Snippets…", symbol: "text.quote", shortcut: "⌘B", keywords: "template reuse text", kind: .key(.snippets)),
+            .init(id: "collect", title: "Collect Copies into a Queue", symbol: "tray.and.arrow.down", keywords: "paste queue stack sequential start", kind: .key(.collect)),
+        ]
         commands.append(.init(id: "search", title: "Search", symbol: "magnifyingglass", shortcut: "⌘F", keywords: "find", kind: .key(.focusSearch)))
 
         let scopes = [(HistoryScope.history, "History", "clock")] + state.folders.map { (HistoryScope.folder($0.id), $0.name, $0.symbol) }
@@ -128,6 +179,14 @@ enum CommandCatalog {
             .init(id: "settings", title: "Settings", symbol: "gearshape", shortcut: "⌘,", keywords: "preferences options", kind: .key(.openSettings)),
             .init(id: "quit", title: "Quit Mahmut", symbol: "power", shortcut: "⌘Q", keywords: "exit", kind: .key(.quit)),
         ]
+        if let app = state.selectedItem?.source, let bundleID = app.bundleID, state.ignoredApps[id: bundleID] == nil {
+            commands.append(.init(id: "ignore-app", title: "Ignore Copies from \(app.name)", symbol: "nosign", keywords: "exclude block app never record privacy", kind: .ignoreApp(app)))
+        }
+        // Last, so they're found by typing without crowding the list.
+        if let item = state.selectedItem, item.canUseWritingTools { commands += WritingTool.allCases.map(writing) }
+        if let item = state.selectedItem, item.kind == .text || item.kind == .url {
+            commands += TextTransform.allCases.map { transform($0, isPro: state.isPro) }
+        }
         return commands
     }
 
@@ -172,6 +231,7 @@ enum FuzzyMatch {
 
 struct CommandPaletteView: View {
     @Binding var query: String
+    var mode: HistoryFeature.PaletteMode = .commands
     let results: [PaletteCommand]
     let selection: Int
     let onRun: @MainActor (PaletteCommand) -> Void
@@ -183,9 +243,9 @@ struct CommandPaletteView: View {
     var body: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                Image(systemName: "command")
+                Image(systemName: modeSymbol)
                     .foregroundStyle(.tint)
-                PanelTextField(placeholder: "Type a command or folder…", text: $query, isFocused: $fieldFocused)
+                PanelTextField(placeholder: modePlaceholder, text: $query, isFocused: $fieldFocused)
                 keycap("esc")
             }
             .padding(.horizontal, 12)
@@ -193,7 +253,7 @@ struct CommandPaletteView: View {
             .background(.primary.opacity(0.07), in: .rect(cornerRadius: 10))
 
             if results.isEmpty {
-                Text("No matching commands")
+                Text(mode == .snippets ? "No matching snippets" : "Nothing matches")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity)
@@ -224,6 +284,24 @@ struct CommandPaletteView: View {
         .shadow(color: .black.opacity(0.22), radius: 24, y: 12)
     }
 
+    private var modeSymbol: String {
+        switch mode {
+        case .commands: "command"
+        case .snippets: "text.quote"
+        case .transforms: "arrow.triangle.2.circlepath"
+        case .writing: "wand.and.sparkles"
+        }
+    }
+
+    private var modePlaceholder: String {
+        switch mode {
+        case .commands: "Type a command or folder…"
+        case .snippets: "Paste which snippet?"
+        case .transforms: "Paste as…"
+        case .writing: "What should happen to this text?"
+        }
+    }
+
     private func row(_ command: PaletteCommand, isSelected: Bool) -> some View {
         HStack(spacing: 10) {
             Image(systemName: command.symbol)
@@ -232,6 +310,7 @@ struct CommandPaletteView: View {
             Text(command.title)
                 .lineLimit(1)
             Spacer(minLength: 8)
+            if command.needsPro { ProBadge() }
             if let shortcut = command.shortcut { keycap(shortcut) }
         }
         .padding(.horizontal, 10)

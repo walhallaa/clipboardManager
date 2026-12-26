@@ -7,6 +7,7 @@
 
 import AppKit
 import ApplicationServices
+import UniformTypeIdentifiers
 import SQLite3
 import ComposableArchitecture
 
@@ -21,6 +22,12 @@ struct WorkspaceClient: Sendable {
     var hasFullDiskAccess: @Sendable () -> Bool
     var haptic: @Sendable (NSHapticFeedbackManager.FeedbackPattern) async -> Void
     var confirm: @Sendable (_ title: String, _ message: String, _ confirmTitle: String) async -> Bool
+    /// Tells the person something, with only an OK button.
+    var inform: @Sendable (_ title: String, _ message: String) async -> Void
+    /// Lets the person choose an app in /Applications.
+    var chooseApp: @Sendable () async -> IgnoredApp?
+    /// Quits and opens again, for permissions that only apply to a fresh launch.
+    var relaunch: @Sendable () async -> Void
     var terminate: @Sendable () async -> Void
 }
 
@@ -52,10 +59,10 @@ struct WorkspaceClient: Sendable {
 extension WorkspaceClient: DependencyKey {
     static let liveValue = WorkspaceClient(
         revealInFinder: { url in
-            await MainActor.run { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+            await MainActor.run { url.withScopedAccess { NSWorkspace.shared.activateFileViewerSelecting([$0]) } }
         },
         open: { url in
-            await MainActor.run { _ = NSWorkspace.shared.open(url) }
+            await MainActor.run { url.withScopedAccess { _ = NSWorkspace.shared.open($0) } }
         },
         openAccessibilitySettings: {
             // The pane plus a card under it with Mahmut's icon to drag in.
@@ -78,7 +85,8 @@ extension WorkspaceClient: DependencyKey {
         },
         confirm: { title, message, confirmTitle in
             await MainActor.run {
-                NSApp.activate()
+                WindowFocus.take()
+                defer { WindowFocus.giveBack() }
                 let alert = NSAlert()
                 alert.messageText = title
                 alert.informativeText = message
@@ -89,6 +97,34 @@ extension WorkspaceClient: DependencyKey {
                 return alert.runModal() == .alertFirstButtonReturn
             }
         },
+        inform: { title, message in
+            await MainActor.run {
+                WindowFocus.take()
+                defer { WindowFocus.giveBack() }
+                let alert = NSAlert()
+                alert.messageText = title
+                alert.informativeText = message
+                alert.runModal()
+            }
+        },
+        chooseApp: {
+            await MainActor.run {
+                let picker = NSOpenPanel()
+                picker.directoryURL = URL(filePath: "/Applications")
+                picker.allowedContentTypes = [.application]
+                picker.prompt = "Ignore"
+                picker.message = "Choose an app whose copies Mahmut should never record."
+                guard picker.runModal() == .OK, let url = picker.url, let id = Bundle(url: url)?.bundleIdentifier else { return nil }
+                return IgnoredApp(bundleID: id, name: FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: ""))
+            }
+        },
+        relaunch: {
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.createsNewApplicationInstance = true
+            // Quit only once the new copy is on its way, or there'd be none.
+            guard (try? await NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration)) != nil else { return }
+            await MainActor.run { NSApp.terminate(nil) }
+        },
         terminate: {
             await MainActor.run { NSApp.terminate(nil) }
         }
@@ -96,7 +132,7 @@ extension WorkspaceClient: DependencyKey {
 
     static let previewValue = WorkspaceClient(
         revealInFinder: { _ in }, open: { _ in }, openAccessibilitySettings: {}, openAccessibilityDisplaySettings: {}, openFullDiskAccessSettings: {},
-        hasFullDiskAccess: { true }, haptic: { _ in }, confirm: { _, _, _ in true }, terminate: {}
+        hasFullDiskAccess: { true }, haptic: { _ in }, confirm: { _, _, _ in true }, inform: { _, _ in }, chooseApp: { nil }, relaunch: {}, terminate: {}
     )
 }
 

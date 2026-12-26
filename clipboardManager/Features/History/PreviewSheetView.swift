@@ -77,7 +77,7 @@ struct PreviewSheetView: View {
                     AppIconView(source: item.source).frame(width: 12, height: 12)
                     Text(item.source.name)
                     Text("·")
-                    Text(item.timestamp, format: .relative(presentation: .named, unitsStyle: .abbreviated))
+                    Text(item.timestamp.isFresh ? "now" : item.timestamp.formatted(.relative(presentation: .named, unitsStyle: .abbreviated)))
                         .help(item.timestamp.formatted(date: .abbreviated, time: .shortened))
                     ForEach(metaParts, id: \.self) { part in
                         Text("·")

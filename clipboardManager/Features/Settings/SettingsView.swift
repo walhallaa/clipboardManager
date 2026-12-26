@@ -28,8 +28,11 @@ struct SettingsView: View {
                 case .capture: captureSection
                 case .privacy: privacySection
                 case .dragAndPaste: dragAndPasteSection
+                case .snippets: snippetsSection
+                case .sync: syncSection
                 case .accessibility: accessibilitySection
                 case .shortcuts: shortcutsSection
+                case .pro: proSection
                 case .about: aboutSection
                 }
             }
@@ -41,6 +44,14 @@ struct SettingsView: View {
         .navigationSplitViewStyle(.balanced)
         .animation(.smooth(duration: 0.22), value: store.section)
         .frame(minWidth: 720, minHeight: 480)
+        .sheet(item: $store.editingSnippet) { snippet in
+            SnippetEditorView(
+                snippet: snippet,
+                isNew: store.snippets[id: snippet.id] == nil,
+                onSave: { store.send(.snippetSaved($0)) },
+                onDelete: { store.send(.snippetDeleted(snippet.id)) }
+            )
+        }
     }
 
     // MARK: - General
@@ -92,7 +103,7 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
         }
         Section("Navigation") {
-            Toggle("Keyboard navigation", isOn: Binding(store.$keyboardNavigation))
+            Toggle("Show keyboard hints in the panel", isOn: Binding(store.$keyboardNavigation))
             Toggle("Show ⌘1–⌘9 hints on cards", isOn: Binding(store.$showShortcutHints))
                 .disabled(!store.keyboardNavigation)
         }
@@ -114,7 +125,7 @@ struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Toggle("Fetch titles for links", isOn: Binding(store.$fetchLinkTitles))
-            Text("Loads the page title for copied URLs so link cards read like bookmarks. Only the first 200 KB of the page is fetched.")
+            Text("Loads each copied page once to read its title and picture, so link cards look like bookmarks.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -183,8 +194,23 @@ struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+        Section("Ignored apps") {
+            ForEach(store.ignoredApps) { app in
+                LabeledContent {
+                    Button("Remove") { store.send(.stopIgnoring(app), animation: .smooth) }
+                } label: {
+                    Label { Text(app.name) } icon: { AppIconImage(bundleID: app.bundleID) }
+                }
+            }
+            LabeledContent {
+                Button("Add App…") { store.send(.ignoreAppTapped) }
+            } label: {
+                Text(store.ignoredApps.isEmpty ? "Never record copies from an app" : "Add another app")
+                Text("You can also right-click a card to ignore the app it came from.")
+            }
+        }
         Section {
-            LabeledContent("Network") { Text("Only the App Store update check and optional link titles use the network. History never leaves this Mac.").foregroundStyle(.secondary) }
+            LabeledContent("Network") { Text("The App Store update check, optional link titles, checking your Pro purchase, and iCloud if you turn on sync. Without sync, your history never leaves this Mac.").foregroundStyle(.secondary) }
         }
     }
 
@@ -231,6 +257,124 @@ struct SettingsView: View {
             Text("Mahmut asks for nothing else with this access. It never reads other apps' windows, text or screen contents — it posts one key event, to the app you were already typing in, at the moment you choose an item. Turn the toggle off and the permission is never used.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: - Snippets
+
+    @ViewBuilder
+    private var snippetsSection: some View {
+        Section {
+            ForEach(store.snippets) { snippet in
+                Button { store.send(.snippetTapped(snippet)) } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "text.quote").foregroundStyle(.tint).frame(width: 20)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(snippet.displayTitle)
+                            Text(snippet.body.split(whereSeparator: \.isNewline).first.map(String.init) ?? "Empty")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                    }
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+            }
+            LabeledContent {
+                Button("New Snippet…") { store.send(.newSnippetTapped) }
+            } label: {
+                Text(store.snippets.isEmpty ? "Text you paste again and again" : "Add another")
+                if !store.isPro { Text("\(store.snippets.count) of \(ProLimits.snippets) used. Mahmut Pro keeps as many as you like.") }
+            }
+        } footer: {
+            Text("Press ⌘B in the panel to paste one, or ⇧⌘B to turn the selected card into one. A snippet can fill in today's date, what's on the clipboard, or ask you for a name first.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    // MARK: - iCloud
+
+    @ViewBuilder
+    private var syncSection: some View {
+        Section {
+            Toggle(isOn: Binding(get: { store.isPro && store.syncEnabled }, set: { store.send(.syncToggled($0)) })) {
+                HStack(spacing: 6) {
+                    Text("Sync with iCloud")
+                    if !store.isPro { ProBadge() }
+                }
+                Text("Pins, folders and snippets, the same on every Mac you use.")
+            }
+            Toggle(isOn: Binding(store.$syncHistory)) {
+                Text("Include history")
+                Text("Everything you copy shows up on your other Macs too.")
+            }
+            .disabled(!store.isPro || !store.syncEnabled)
+            if store.isPro, store.syncEnabled {
+                LabeledContent {
+                    Button("Sync Now") { store.send(.syncNowTapped) }
+                        .disabled(store.syncStatus == .syncing)
+                } label: {
+                    Label(syncStatusText.text, systemImage: syncStatusText.symbol)
+                        .foregroundStyle(syncStatusText.isProblem ? Color.orange : Color.secondary)
+                }
+            }
+        }
+        Section("What stays on this Mac") {
+            LabeledContent("Sensitive items") { Text("Cards, keys, passwords and anything you mark with ⌘L").foregroundStyle(.secondary) }
+            LabeledContent("Files and videos") { Text("Only their location is kept, which means nothing on another Mac").foregroundStyle(.secondary) }
+            Text("Everything else is encrypted in your own private iCloud storage. We can't see it.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        Section {
+            LabeledContent {
+                Button("Remove…", role: .destructive) { store.send(.removeFromCloudTapped) }
+            } label: {
+                Text("Remove Mahmut's data from iCloud")
+                Text("Your Macs keep what they have.")
+            }
+            if let message = store.cloudMessage {
+                Text(message).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var syncStatusText: (text: String, symbol: String, isProblem: Bool) {
+        switch store.syncStatus {
+        case .off: ("Starting…", "icloud", false)
+        case .syncing: ("Syncing…", "arrow.triangle.2.circlepath.icloud", false)
+        case let .upToDate(date): ("Up to date, \(date.formatted(date: .omitted, time: .shortened))", "checkmark.icloud", false)
+        case .needsAccount: ("Sign in to iCloud in System Settings", "exclamationmark.icloud", true)
+        case let .failed(message): (message, "exclamationmark.icloud", true)
+        }
+    }
+
+    // MARK: - Pro
+
+    @ViewBuilder
+    private var proSection: some View {
+        Section {
+            LabeledContent {
+                Button(store.isPro ? "See What's Included" : "See Mahmut Pro…") { store.send(.showPro(nil)) }
+            } label: {
+                Text(store.isPro ? "Mahmut Pro is unlocked" : "One purchase, no subscription")
+                Text(store.isPro ? "Thank you for supporting Mahmut." : "Pay once and use it on every Mac with your Apple Account.")
+            }
+        }
+        Section("Included") {
+            ForEach(ProFeature.allCases) { feature in
+                Label {
+                    Text(feature.title)
+                    Text(feature.blurb).font(.caption).foregroundStyle(.secondary)
+                } icon: {
+                    Image(systemName: feature.symbol).foregroundStyle(.tint)
+                }
+            }
         }
     }
 
@@ -335,7 +479,20 @@ struct SettingsView: View {
             shortcutRow("Open file or link", "⌘ O")
             shortcutRow("Show in Finder", "⇧ ⌘ R")
             shortcutRow("Copy file path", "⌥ ⌘ C")
+            shortcutRow("Edit text", "⇧ ⌘ E")
+            shortcutRow("Writing Tools", "⌘ I")
             shortcutRow("Delete", "⌫")
+        }
+        Section("Queue & snippets") {
+            shortcutRow("Add to the paste queue", "⌘ J")
+            shortcutRow("Paste the next one in the queue", "⌘ V")
+            shortcutRow("Paste a snippet", "⌘ B")
+            shortcutRow("Save as snippet", "⇧ ⌘ B")
+        }
+        Section("Search filters") {
+            shortcutRow("Copied from an app", "from:safari")
+            shortcutRow("Of one kind: text, link, image, file, video, color, group", "type:image")
+            shortcutRow("Pinned only", "is:pinned")
         }
         Section("Folders & capture") {
             shortcutRow("Previous / next folder", "\(KeyboardLayout.scopeKeysLabel)   or   ⌃ ⇧ ⇥ / ⌃ ⇥")
@@ -379,7 +536,7 @@ struct SettingsView: View {
                     Text("Version \(AppVersion.current) (\(AppVersion.build))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text("Private, and fully on-device.")
+                    Text("Your clipboard, kept private.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

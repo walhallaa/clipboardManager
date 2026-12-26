@@ -133,7 +133,7 @@ struct EmailAvatar: View {
     var size: CGFloat = 40
 
     /// The domain without "@", lowercased: one key, one hue, everywhere.
-    static func colorKey(_ address: String) -> String {
+    nonisolated static func colorKey(_ address: String) -> String {
         String(address.split(separator: "@").last ?? Substring(address)).lowercased()
     }
 

@@ -115,6 +115,8 @@ struct ClipboardItem: Identifiable, Equatable, Hashable, Sendable {
     var groupID: UUID? = nil
 
     var isGroup: Bool { kind == .group }
+    /// Text, or an image whose text was recognised.
+    var canUseWritingTools: Bool { !isSensitive && (kind == .text || (kind == .image && !preview.isEmpty)) }
 
     /// "3 Images", "2 Files", or "4 Items" when the kinds are mixed.
     var groupTitle: String {
@@ -294,4 +296,10 @@ enum KindFilter: String, CaseIterable, Sendable, Equatable, Identifiable {
         guard let memberKind = item.memberKind else { return false }
         return matches(memberKind)
     }
+}
+
+extension Date {
+    /// The formatter calls the current second "in 0s".
+    var isFresh: Bool { timeIntervalSinceNow > -2 }
+    var shortAge: String { isFresh ? "now" : formatted(.relative(presentation: .numeric, unitsStyle: .narrow)) }
 }

@@ -18,6 +18,9 @@ struct OnboardingFeature {
         }
 
         var step: Step = .welcome
+        var isOpen = false
+        /// Full Disk Access applies only after a restart; offer one once they've been there.
+        var visitedFileAccess = false
         var isAccessibilityTrusted = false
         var hasFullDiskAccess = false
         var launchStatus: LaunchAtLoginClient.Status = .off
@@ -40,6 +43,8 @@ struct OnboardingFeature {
         case openAccessibilitySettings
         case openFullDiskAccessSettings
         case openLoginItemsSettings
+        case reopenApp
+        case seeProTapped
         case launchAtLoginToggled(Bool)
         case finish(openPanel: Bool)
         case delegate(Delegate)
@@ -52,6 +57,7 @@ struct OnboardingFeature {
 
         enum Delegate: Equatable {
             case finished(openPanel: Bool)
+            case showPaywall
         }
     }
 
@@ -66,9 +72,20 @@ struct OnboardingFeature {
         Reduce { state, action in
             switch action {
             case let .windowVisibilityChanged(visible):
-                guard visible else { return .cancel(id: CancelID.statusPolling) }
-                // Pick up where the guide was if the app was reopened mid-way.
-                state.step = state.hasCompletedOnboarding ? .welcome : (State.Step(rawValue: state.savedStep) ?? .welcome)
+                guard visible else {
+                    // Closed by hand (quitting doesn't come through here): that's a "no
+                    // thanks", so it won't open by itself again. The menu still has it.
+                    state.isOpen = false
+                    state.$hasCompletedOnboarding.withLock { $0 = true }
+                    state.$savedStep.withLock { $0 = 0 }
+                    return .cancel(id: CancelID.statusPolling)
+                }
+                if !state.isOpen {
+                    state.isOpen = true
+                    state.visitedFileAccess = false
+                    // Pick up where the guide was if the app was reopened midway.
+                    state.step = State.Step(rawValue: state.savedStep) ?? .welcome
+                }
                 // Permissions are granted in System Settings while this is open,
                 // so keep checking; each step flips to a checkmark on its own.
                 return .run { send in
@@ -98,7 +115,8 @@ struct OnboardingFeature {
             case .next:
                 guard let next = State.Step(rawValue: state.step.rawValue + 1) else { return .none }
                 state.step = next
-                state.$savedStep.withLock { $0 = next.rawValue }
+                state.$savedStep.withLock { $0 = next == .done ? 0 : next.rawValue }
+                if next == .done { state.$hasCompletedOnboarding.withLock { $0 = true } }
                 return .none
 
             case .back:
@@ -115,7 +133,14 @@ struct OnboardingFeature {
             case .openAccessibilitySettings:
                 return .run { _ in await workspace.openAccessibilitySettings() }
 
+            case .reopenApp:
+                return .run { _ in await workspace.relaunch() }
+
+            case .seeProTapped:
+                return .send(.delegate(.showPaywall))
+
             case .openFullDiskAccessSettings:
+                state.visitedFileAccess = true
                 return .run { _ in await workspace.openFullDiskAccessSettings() }
 
             case .openLoginItemsSettings:

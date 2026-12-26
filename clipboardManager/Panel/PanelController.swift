@@ -57,6 +57,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main ?? NSScreen.screens.first
         guard let screen else { return }
         let visible = screen.visibleFrame
+        PanelMetrics.fit(screenHeight: visible.height)
         let width = min(visible.width - 2 * PanelMetrics.horizontalScreenInset, PanelMetrics.maxWidth)
         let frame = NSRect(
             x: (visible.midX - width / 2).rounded(),
@@ -181,6 +182,19 @@ final class PanelController: NSObject, NSWindowDelegate {
         let option = flags.contains(.option)
         let editingText = panel.firstResponder is NSTextView
 
+        // Choosing a candidate in Japanese, Chinese or Korean: every key is the input method's.
+        if (panel.firstResponder as? NSTextView)?.hasMarkedText() == true { return false }
+
+        // The multi-line editor keeps every key but these: Return is a new line.
+        if let editor = panel.firstResponder as? PanelEditorTextView {
+            switch event.keyCode {
+            case KeyboardLayout.escape: emit(.key(.escape)); return true
+            case KeyboardLayout.returnKey where command, KeyboardLayout.keypadEnter where command:
+                emit(.key(.confirm(plainText: false))); return true
+            default: return editor.performEditingShortcut(event)
+            }
+        }
+
         switch event.keyCode {
         case KeyboardLayout.escape:
             emit(.key(.escape)); return true
@@ -222,8 +236,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         }
 
         if command {
-            guard let chars = event.charactersIgnoringModifiers, chars.count == 1 else { return false }
-            let key = chars.lowercased()
+            guard let key = event.shortcutKey else { return false }
             switch (key, shift, option) {
             case ("f", false, false): emit(.key(.focusSearch))
             case ("k", false, false): emit(.key(.commandPalette))
@@ -252,6 +265,11 @@ final class PanelController: NSObject, NSWindowDelegate {
                 // In the search field ⌘A selects its text, as everywhere else.
                 if editingText { return false }
                 emit(.key(.selectAll))
+            case ("j", false, false): emit(.key(.queue))
+            case ("b", false, false): emit(.key(.snippets))
+            case ("b", true, false): emit(.key(.saveSnippet))
+            case ("i", false, false): emit(.key(.writingTools))
+            case ("e", true, false): emit(.key(.edit))
             case ("m", false, false): emit(.key(.merge))
             case ("m", true, false): emit(.key(.split))
             // Layouts that print the brackets on some other key still work.
@@ -264,8 +282,7 @@ final class PanelController: NSObject, NSWindowDelegate {
             return true
         }
 
-        if option, !editingText, let chars = event.charactersIgnoringModifiers, chars.count == 1,
-           let number = Int(chars), (1...6).contains(number) {
+        if option, !editingText, let key = event.shortcutKey, let number = Int(key), (1...6).contains(number) {
             emit(.key(.setFilter(number - 1)))
             return true
         }

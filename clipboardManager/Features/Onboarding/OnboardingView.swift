@@ -13,6 +13,7 @@ import SwiftUI
 struct OnboardingView: View {
     @Bindable var store: StoreOf<OnboardingFeature>
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var isContinueFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -27,6 +28,8 @@ struct OnboardingView: View {
             footer
         }
         .frame(width: 600, height: 520)
+        // Not "Skip Setup", which comes first.
+        .defaultFocus($isContinueFocused, true)
         .animation(reduceMotion ? .easeOut(duration: 0.15) : .smooth(duration: 0.3), value: store.step)
     }
 
@@ -56,7 +59,7 @@ struct OnboardingView: View {
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 14) {
                 feature("keyboard", "Press \(store.toggleShortcut.display) anywhere", "The panel slides up over whatever you're doing. Arrow to an item, press ↩, and it's pasted.")
-                feature("lock.shield", "Private by design", "Your history never leaves this Mac. Card numbers, keys and passwords are masked.")
+                feature("lock.shield", "Private by design", "Your history stays on this Mac unless you turn on iCloud Sync. Card numbers, keys and passwords are masked.")
                 feature("checklist", "Two quick choices", "One permission makes pasting instant; one is optional. About 30 seconds.")
             }
             .padding(.top, 8)
@@ -98,7 +101,7 @@ struct OnboardingView: View {
                 HStack(alignment: .center, spacing: 18) {
                     VStack(alignment: .leading, spacing: 8) {
                         numbered(1, "Open Full Disk Access")
-                        numbered(2, "Drag this icon into the list")
+                        numbered(2, "Drag this icon into the list, or press + and choose Mahmut")
                         numbered(3, "Turn its switch on")
                     }
                     Spacer(minLength: 0)
@@ -108,10 +111,20 @@ struct OnboardingView: View {
                 .padding(16)
                 .background(.primary.opacity(0.05), in: .rect(cornerRadius: 14))
                 .transition(.opacity)
-                note("If you're asked to quit and reopen Mahmut, go ahead: this guide picks up right here.")
+                if store.visitedFileAccess {
+                    HStack(spacing: 12) {
+                        note("Switch on, but still not allowed here? It applies after Mahmut reopens.")
+                        Spacer(minLength: 0)
+                        Button("Reopen Mahmut") { store.send(.reopenApp) }
+                    }
+                    .transition(.opacity)
+                } else {
+                    note("If you're asked to quit and reopen Mahmut, go ahead: this guide picks up right here.")
+                }
             }
         }
         .animation(.smooth(duration: 0.25), value: store.hasFullDiskAccess)
+        .animation(.smooth(duration: 0.25), value: store.visitedFileAccess)
     }
 
     private var startup: some View {
@@ -165,10 +178,13 @@ struct OnboardingView: View {
             .font(.title3)
             VStack(alignment: .leading, spacing: 10) {
                 tip("Hold ⌘ in the panel to see every shortcut, or press ⌘K for all commands.")
+                tip("Line up a few items with ⌘J, then each ⌘V pastes the next one.")
                 tip("Press ⌘L to mask anything you copied that is secret.")
                 tip("Replay this guide any time from Settings → General.")
             }
             .padding(.top, 8)
+            Button("See what Mahmut Pro adds") { store.send(.seeProTapped) }
+                .buttonStyle(.link)
         }
     }
 
@@ -202,6 +218,7 @@ struct OnboardingView: View {
                 Button(continueTitle) { store.send(.next) }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
+                    .focused($isContinueFocused)
             }
         }
         .controlSize(.large)

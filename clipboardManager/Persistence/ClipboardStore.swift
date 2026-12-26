@@ -39,9 +39,15 @@ enum FolderDeletion: Sendable, Equatable {
 final class ClipboardStore: @unchecked Sendable {
     private static let logger = Logger(subsystem: "com.walhallaa.clipboardManager", category: "ClipboardStore")
 
-    private let persistence: PersistenceController
+    /// The app's one store, shared by the client and iCloud sync.
+    static let shared = ClipboardStore(persistence: PersistenceController(), blobs: BlobStore())
+
+    let persistence: PersistenceController
     let blobs: BlobStore
-    private var context: NSManagedObjectContext { persistence.context }
+    /// Tells iCloud sync what the user changed. Retention reports separately, and
+    /// changes that came from iCloud aren't reported at all.
+    let changes = StoreChangeFeed()
+    var context: NSManagedObjectContext { persistence.context }
 
     init(persistence: PersistenceController, blobs: BlobStore) {
         self.persistence = persistence
@@ -51,12 +57,14 @@ final class ClipboardStore: @unchecked Sendable {
     // MARK: - Lifecycle
 
     /// Opens the store, upgrades v2.x rows and sweeps orphaned files.
-    func prepare() async throws {
+    /// Returns where a damaged history was moved, when that just happened.
+    func prepare() async throws -> URL? {
         try await persistence.ready()
         try await context.perform { [self] in
             try migrateLegacyRows()
         }
         await sweepOrphans()
+        return persistence.recoveredBackup
     }
 
     // MARK: - Queries
@@ -68,10 +76,6 @@ final class ClipboardStore: @unchecked Sendable {
         "folderID", "sensitivity", "linkTitle", "linkIconPath",
         "memberKind", "parentID",
     ]
-
-    static func searchTerms(_ search: String) -> [String] {
-        search.split(whereSeparator: \.isWhitespace).map(String.init)
-    }
 
     func load(_ query: ItemQuery) async throws -> [ClipboardItem] {
         try await persistence.ready()
@@ -85,11 +89,12 @@ final class ClipboardStore: @unchecked Sendable {
             ]
             // Group members only ever appear inside their group.
             var predicates: [NSPredicate] = [NSPredicate(format: "parentID == nil")]
-            let terms = Self.searchTerms(query.search)
+            let search = SearchQuery(query.search)
+            let terms = search.terms
             switch query.scope {
             case .history:
                 // Searching from History looks inside folders too; browsing doesn't.
-                if terms.isEmpty { predicates.append(NSPredicate(format: "folderID == nil")) }
+                if search.isEmpty { predicates.append(NSPredicate(format: "folderID == nil")) }
             case let .folder(id):
                 predicates.append(NSPredicate(format: "folderID == %@", id as CVarArg))
             }
@@ -100,6 +105,14 @@ final class ClipboardStore: @unchecked Sendable {
                     format: "previewText CONTAINS[cd] %@ OR text CONTAINS[cd] %@ OR fileName CONTAINS[cd] %@ OR sourceAppName CONTAINS[cd] %@ OR linkTitle CONTAINS[cd] %@",
                     term, term, term, term, term
                 ))
+            }
+            if let app = search.app {
+                predicates.append(NSPredicate(format: "sourceAppName CONTAINS[cd] %@", app))
+            }
+            if search.pinnedOnly { predicates.append(NSPredicate(format: "isPinned == YES")) }
+            if let kinds = search.kinds {
+                let raw = kinds.map(\.rawValue)
+                predicates.append(NSPredicate(format: "type IN %@ OR memberKind IN %@", raw, raw))
             }
             if let kinds = query.kinds {
                 let raw = kinds.map(\.rawValue)
@@ -117,6 +130,17 @@ final class ClipboardStore: @unchecked Sendable {
                 }
             }
             return items
+        }
+    }
+
+    /// One item by id, with its members when it's a group. Works for members too.
+    func item(id: UUID) async throws -> ClipboardItem? {
+        try await persistence.ready()
+        return try await context.perform { [self] in
+            guard let entity = try fetchEntity(id: id) else { return nil }
+            var item = ClipboardItem(entity: entity)
+            if item.isGroup { item.members = try fetchMembers(of: id).map(ClipboardItem.init(entity:)) }
+            return item
         }
     }
 
@@ -144,7 +168,7 @@ final class ClipboardStore: @unchecked Sendable {
     }
 
     /// The given rows plus the members of any groups among them.
-    private func withMembers(_ entities: [ClipboardEntity]) throws -> [ClipboardEntity] {
+    func withMembers(_ entities: [ClipboardEntity]) throws -> [ClipboardEntity] {
         let groupIDs = entities.filter { $0.type == ClipboardKind.group.rawValue }.compactMap(\.id)
         guard !groupIDs.isEmpty else { return entities }
         let request: NSFetchRequest<ClipboardEntity> = ClipboardEntity.fetchRequest()
@@ -152,11 +176,11 @@ final class ClipboardStore: @unchecked Sendable {
         return entities + (try context.fetch(request))
     }
 
-    private static func blobNames(_ entities: [ClipboardEntity]) -> [(String?, String?, String?)] {
+    static func blobNames(_ entities: [ClipboardEntity]) -> [(String?, String?, String?)] {
         entities.map { ($0.imagePath, $0.thumbnailPath, $0.linkIconPath) }
     }
 
-    private func removeBlobs(_ files: [(String?, String?, String?)]) {
+    func removeBlobs(_ files: [(String?, String?, String?)]) {
         for (image, thumb, icon) in files {
             blobs.remove(imageName: image, thumbnailName: thumb)
             blobs.remove(imageName: nil, thumbnailName: icon)
@@ -216,6 +240,7 @@ final class ClipboardStore: @unchecked Sendable {
             entity.createdAt = Date()
             entity.sortIndex = Int32(existing)
             try context.save()
+            changes.send(.folderSaved(id))
             return ClipboardFolder(id: id, name: name, symbol: "folder", createdAt: entity.createdAt ?? Date(), itemCount: 0)
         }
     }
@@ -226,6 +251,7 @@ final class ClipboardStore: @unchecked Sendable {
             guard let entity = try fetchFolder(id: id) else { return }
             entity.name = name
             try context.save()
+            changes.send(.folderSaved(id))
         }
     }
 
@@ -234,6 +260,7 @@ final class ClipboardStore: @unchecked Sendable {
         let files: [(String?, String?, String?)] = try await context.perform { [self] in
             let items = try context.fetch(Self.itemsRequest(inFolder: id))
             var files: [(String?, String?, String?)] = []
+            let ids = try withMembers(items).compactMap(\.id)
             switch strategy {
             case .moveItemsToHistory:
                 for item in items {
@@ -247,6 +274,8 @@ final class ClipboardStore: @unchecked Sendable {
             }
             if let folder = try fetchFolder(id: id) { context.delete(folder) }
             try context.save()
+            changes.send(strategy == .deleteItems ? .deleted(ids) : .saved(ids))
+            changes.send(.folderDeleted(id))
             return files
         }
         removeBlobs(files)
@@ -259,6 +288,7 @@ final class ClipboardStore: @unchecked Sendable {
             entity.folderID = folderID
             entity.timestamp = Date()
             try context.save()
+            changes.send(.saved(try withMembers([entity]).compactMap(\.id)))
         }
     }
 
@@ -313,6 +343,7 @@ final class ClipboardStore: @unchecked Sendable {
             try context.save()
             return ClipboardItem(entity: entity)
         }
+        changes.send(.saved([id]))
         return .inserted(item)
     }
 
@@ -340,7 +371,7 @@ final class ClipboardStore: @unchecked Sendable {
             return try await insert(only.draft)
         }
 
-        let item = try await context.perform { [self] in
+        let item = try await context.perform { [self, members] in
             let groupID = UUID()
             let children = members.enumerated().map { index, member in
                 let entity = ClipboardEntity(context: context)
@@ -355,6 +386,7 @@ final class ClipboardStore: @unchecked Sendable {
             item.members = children.map(ClipboardItem.init(entity:))
             return item
         }
+        changes.send(.saved([item.id] + item.members.map(\.id)))
         return .inserted(item)
     }
 
@@ -475,6 +507,7 @@ final class ClipboardStore: @unchecked Sendable {
             try context.save()
             var item = ClipboardItem(entity: parent)
             item.members = children.map(ClipboardItem.init(entity:))
+            changes.send(.saved([item.id] + item.members.map(\.id)))
             return .inserted(item)
         }
     }
@@ -504,6 +537,7 @@ final class ClipboardStore: @unchecked Sendable {
                 results.append(.inserted(ClipboardItem(entity: copy)))
             }
             try context.save()
+            changes.send(.saved(results.compactMap { if case let .inserted(item) = $0 { item.id } else { nil } }))
             return results
         }
     }
@@ -575,6 +609,7 @@ final class ClipboardStore: @unchecked Sendable {
             if let heroName { entity.thumbnailPath = heroName }
             if let iconName { entity.linkIconPath = iconName }
             try context.save()
+            changes.send(.saved([id]))
             return ClipboardItem(entity: entity)
         }
     }
@@ -589,6 +624,7 @@ final class ClipboardStore: @unchecked Sendable {
                 .filter { !$0.isEmpty }.joined(separator: " ")
             entity.previewText = String(excerpt.prefix(160))
             try context.save()
+            changes.send(.saved([id]))
             return ClipboardItem(entity: entity)
         }
     }
@@ -611,7 +647,41 @@ final class ClipboardStore: @unchecked Sendable {
         try await context.perform { [self] in
             guard let entity = try fetchEntity(id: id) else { return }
             entity.isPinned = pinned
+            // Back under the history limits: count its age from now, not from the copy.
+            if !pinned, entity.folderID == nil { entity.timestamp = Date() }
             try context.save()
+            changes.send(.saved(try withMembers([entity]).compactMap(\.id)))
+        }
+    }
+
+    /// Replaces a text item's content, reading it afresh: an edited note can
+    /// become a link or a color, or turn out to hold a card number.
+    func updateText(id: UUID, _ text: String) async throws -> ClipboardItem? {
+        try await persistence.ready()
+        return try await context.perform { [self] in
+            guard let entity = try fetchEntity(id: id),
+                  let kind = ClipboardKind(rawValue: entity.type ?? ""), [.text, .url, .color].contains(kind)
+            else { return nil }
+            guard entity.text != text else { return ClipboardItem(entity: entity) }
+            let facts = TextFacts(text)
+            let stale = Self.blobNames([entity])
+            entity.type = facts.kind.rawValue
+            entity.text = text
+            entity.content = nil
+            entity.richTextData = nil
+            entity.previewText = facts.preview
+            entity.contentDescriptionString = facts.preview
+            entity.contentHash = facts.hash
+            entity.byteCount = Int64(text.utf8.count)
+            entity.sensitivity = facts.sensitive.map { Self.encodeSensitivity($0.kind, detail: $0.detail) }
+            // The old link's title and pictures don't describe the new text.
+            entity.linkTitle = nil
+            entity.thumbnailPath = nil
+            entity.linkIconPath = nil
+            try context.save()
+            removeBlobs(stale)
+            changes.send(.saved([id]))
+            return ClipboardItem(entity: entity)
         }
     }
 
@@ -625,11 +695,14 @@ final class ClipboardStore: @unchecked Sendable {
                 let match = SensitiveContent.markedByUser(text)
                 entity.sensitivity = Self.encodeSensitivity(match.kind, detail: nil)
                 entity.previewText = match.masked
+                // Sensitive items are forgotten sooner; start that clock now.
+                if !entity.isPinned, entity.folderID == nil { entity.timestamp = Date() }
             } else {
                 entity.sensitivity = nil
                 entity.previewText = TextClassifier.preview(for: text)
             }
             try context.save()
+            changes.send(.saved([id]))
             return ClipboardItem(entity: entity)
         }
     }
@@ -641,8 +714,10 @@ final class ClipboardStore: @unchecked Sendable {
             request.predicate = NSPredicate(format: "id IN %@", ids)
             let entities = try withMembers(context.fetch(request))
             let files = Self.blobNames(entities)
+            let deleted = entities.compactMap(\.id)
             entities.forEach(context.delete)
             try context.save()
+            changes.send(.deleted(deleted))
             return files
         }
         removeBlobs(files)
@@ -687,8 +762,10 @@ final class ClipboardStore: @unchecked Sendable {
             let ids = doomed.compactMap(\.id)
             let entities = try withMembers(Array(doomed))
             let files = Self.blobNames(entities)
+            let expired = entities.compactMap(\.id)
             entities.forEach(context.delete)
             try context.save()
+            changes.send(.expired(expired))
             return (ids, files)
         }
         removeBlobs(victims.files)
@@ -703,14 +780,14 @@ final class ClipboardStore: @unchecked Sendable {
         return request
     }
 
-    private func fetchEntity(id: UUID) throws -> ClipboardEntity? {
+    func fetchEntity(id: UUID) throws -> ClipboardEntity? {
         let request: NSFetchRequest<ClipboardEntity> = ClipboardEntity.fetchRequest()
         request.predicate = NSPredicate(format: "id == %@", id as CVarArg)
         request.fetchLimit = 1
         return try context.fetch(request).first
     }
 
-    private func fetchFolder(id: UUID) throws -> FolderEntity? {
+    func fetchFolder(id: UUID) throws -> FolderEntity? {
         let request: NSFetchRequest<FolderEntity> = FolderEntity.fetchRequest()
         request.predicate = NSPredicate(format: "id == %@", id as CVarArg)
         request.fetchLimit = 1
@@ -723,7 +800,7 @@ final class ClipboardStore: @unchecked Sendable {
     }
 
     /// `existingID` for callers already on the context's queue.
-    private func existingIDNow(hash: String) throws -> UUID? {
+    func existingIDNow(hash: String) throws -> UUID? {
         let request = NSFetchRequest<NSDictionary>(entityName: "ClipboardEntity")
         request.resultType = .dictionaryResultType
         request.propertiesToFetch = ["id"]
@@ -826,6 +903,28 @@ final class ClipboardStore: @unchecked Sendable {
     }
 }
 
+/// What a piece of text is, worked out once for captures and edits alike.
+private struct TextFacts {
+    var kind: ClipboardKind
+    var preview: String
+    var sensitive: SensitiveMatch?
+    var hash: String
+
+    init(_ text: String) {
+        kind = TextClassifier.kind(for: text)
+        switch kind {
+        case .color:
+            preview = ParsedColor.parse(text)?.hexString ?? text
+        case .url:
+            preview = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        default:
+            sensitive = SensitiveContent.detect(in: text)
+            preview = sensitive?.masked ?? TextClassifier.preview(for: text)
+        }
+        hash = Draft.hash(of: Data(text.utf8), kind: kind)
+    }
+}
+
 private struct LegacySourceApp: Decodable {
     var applicationTitle: String?
 }
@@ -861,26 +960,14 @@ private struct Draft {
         let hasText = !string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         if hasText {
-            let detected = TextClassifier.kind(for: string)
-            kind = detected
+            let facts = TextFacts(string)
+            kind = facts.kind
             text = string
-            richText = snapshot.rtf
-            switch detected {
-            case .color:
-                let parsed = ParsedColor.parse(string)
-                preview = parsed?.hexString ?? string
-            case .url:
-                preview = string.trimmingCharacters(in: .whitespacesAndNewlines)
-            default:
-                if let match = SensitiveContent.detect(in: string) {
-                    sensitive = match
-                    preview = match.masked
-                    richText = nil
-                } else {
-                    preview = TextClassifier.preview(for: string)
-                }
-            }
-            hash = Self.hash(of: Data(string.utf8), kind: detected)
+            sensitive = facts.sensitive
+            // Formatting would carry the hidden value along unmasked.
+            richText = facts.sensitive == nil ? snapshot.rtf : nil
+            preview = facts.preview
+            hash = facts.hash
             byteCount = Int64(string.utf8.count)
             return
         }

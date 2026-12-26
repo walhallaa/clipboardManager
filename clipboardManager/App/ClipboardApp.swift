@@ -42,7 +42,11 @@ private struct MenuBarMenu: View {
             Button("Update to \(update.listing.version)…") { store.send(.menuOpenUpdate) }
         }
         Divider()
+        Button(store.queue.isActive ? "Stop Paste Queue" : "Collect Copies into a Queue") { store.send(.menuToggleCollecting) }
         Toggle("Pause Capturing", isOn: Binding(store.history.$capturePaused))
+        if !store.isPro {
+            Button("Mahmut Pro…") { store.send(.menuShowPro) }
+        }
         Button("Settings…") { store.send(.menuOpenSettings) }
             .keyboardShortcut(KeyEquivalent(KeyboardLayout.settingsKeyCharacter))
         Button("Welcome Guide…") { store.send(.menuShowOnboarding) }

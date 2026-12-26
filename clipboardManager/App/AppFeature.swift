@@ -16,6 +16,10 @@ struct AppFeature {
         var history = HistoryFeature.State()
         var settings = SettingsFeature.State()
         var onboarding = OnboardingFeature.State()
+        var queue = PasteQueueFeature.State()
+        var paywall = PaywallFeature.State()
+        var sync = SyncFeature.State()
+        @Shared(.isPro) var isPro
         @Shared(.hasCompletedOnboarding) var hasCompletedOnboarding
         @Shared(.toggleShortcut) var toggleShortcut
         @Shared(.availableUpdate) var availableUpdate
@@ -25,6 +29,11 @@ struct AppFeature {
     enum Action {
         case appLaunched
         case hotKeyPressed
+        case dockIconClicked
+        case proChanged(Bool)
+        case menuToggleCollecting
+        case menuShowPro
+        case showPaywall(ProFeature?)
         case shortcutChanged(KeyboardShortcutSpec)
         case updateChecked(AppStoreListing?)
         case menuShowPanel
@@ -36,6 +45,9 @@ struct AppFeature {
         case history(HistoryFeature.Action)
         case settings(SettingsFeature.Action)
         case onboarding(OnboardingFeature.Action)
+        case queue(PasteQueueFeature.Action)
+        case paywall(PaywallFeature.Action)
+        case sync(SyncFeature.Action)
     }
 
     private enum CancelID { case hotKey, updates }
@@ -43,6 +55,8 @@ struct AppFeature {
     @Dependency(\.hotKeys) var hotKeys
     @Dependency(\.settingsWindow) var settingsWindow
     @Dependency(\.onboardingWindow) var onboardingWindow
+    @Dependency(\.paywallWindow) var paywallWindow
+    @Dependency(\.purchases) var purchases
     @Dependency(\.workspace) var workspace
     @Dependency(\.updates) var updates
     @Dependency(\.continuousClock) var clock
@@ -51,14 +65,23 @@ struct AppFeature {
         Scope(state: \.history, action: \.history) { HistoryFeature() }
         Scope(state: \.settings, action: \.settings) { SettingsFeature() }
         Scope(state: \.onboarding, action: \.onboarding) { OnboardingFeature() }
+        Scope(state: \.queue, action: \.queue) { PasteQueueFeature() }
+        Scope(state: \.paywall, action: \.paywall) { PaywallFeature() }
+        Scope(state: \.sync, action: \.sync) { SyncFeature() }
 
         Reduce { state, action in
             switch action {
             case .appLaunched:
                 let shortcut = state.$toggleShortcut
-                let showOnboarding = !state.hasCompletedOnboarding
+                @Shared(.onboardingStep) var onboardingStep
+                // A saved step means it was open when Mahmut had to restart for a permission.
+                let showOnboarding = !state.hasCompletedOnboarding || onboardingStep != 0
                 return .merge(
                     .send(.history(.task)),
+                    .send(.sync(.task)),
+                    .run { send in
+                        for await unlocked in purchases.entitlement() { await send(.proChanged(unlocked)) }
+                    },
                     .run { _ in
                         guard showOnboarding else { return }
                         try await clock.sleep(for: .seconds(1))
@@ -80,6 +103,42 @@ struct AppFeature {
 
             case .hotKeyPressed, .menuShowPanel:
                 return .send(.history(.togglePresentation))
+
+            case .dockIconClicked:
+                return state.history.isPresented ? .none : .send(.history(.present))
+
+            case let .proChanged(unlocked):
+                guard state.isPro != unlocked else { return .none }
+                state.$isPro.withLock { $0 = unlocked }
+                return .none
+
+            case let .showPaywall(feature), let .settings(.delegate(.showPaywall(feature))), let .history(.delegate(.showPaywall(feature))):
+                state.paywall.highlighted = feature
+                return .merge(
+                    .send(.history(.dismiss(.lostFocus))),
+                    .run { _ in await paywallWindow.open() }
+                )
+
+            case .menuShowPro, .onboarding(.delegate(.showPaywall)):
+                return .send(.showPaywall(nil))
+
+            case .queue(.delegate(.showPaywall)):
+                return .send(.showPaywall(.queue))
+
+            case let .history(.delegate(.queue(ids))):
+                return .send(.queue(.enqueue(ids)))
+
+            case .history(.delegate(.collect)):
+                return .send(.queue(.startCollecting))
+
+            case .menuToggleCollecting:
+                return .send(.queue(state.queue.isActive ? .stop : .startCollecting))
+
+            case let .history(.delegate(.captured(id))):
+                return .send(.queue(.captured(id)))
+
+            case let .sync(.event(.applied(inserted))):
+                return .send(.history(.synced(inserted: inserted)))
 
             case let .shortcutChanged(spec):
                 return hotKeyEffect(spec)
@@ -133,7 +192,7 @@ struct AppFeature {
             case .menuQuit, .history(.delegate(.quit)):
                 return .run { _ in await workspace.terminate() }
 
-            case .history, .settings, .onboarding:
+            case .history, .settings, .onboarding, .queue, .paywall, .sync:
                 return .none
             }
         }

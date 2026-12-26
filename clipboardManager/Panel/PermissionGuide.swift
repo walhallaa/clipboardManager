@@ -276,7 +276,7 @@ private struct GuideCard: View {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     MiniSwitchDemo(animate: !reduceMotion)
                         .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
-                    Text("Already listed? Turn it on, or drag it in again if it still doesn't work.")
+                    Text("Or press + and choose it. Already listed? Turn it on, or drag it in again.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

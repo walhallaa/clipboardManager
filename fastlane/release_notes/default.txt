@@ -1,7 +1,13 @@
-Copy several items at once and they stay together as one card, with a setting to keep them separate.
-Select several cards with Command-click or Shift-click to paste, copy or delete them together.
-Merge selected cards into one group with Command-M, or split a group back into separate items with Shift-Command-M.
-Quick Look shows every item in a group side by side.
-Setting up permissions is easier: a guide appears next to System Settings and shows you exactly what to drag and switch on.
-The welcome guide now shows when Full Disk Access is on and helps you finish turning on launch at login.
-Smaller fixes and polish.
+Paste Queue: copy several things in a row, then press Command-V again and again to paste them in order.
+Snippets: save text you use often, with dates and blanks that fill in as you paste.
+Writing Tools: fix, rewrite, shorten, summarize or translate anything you copied, right on your Mac.
+Power Transforms: links without tracking, sorted lines, Base64, camelCase and many more ways to paste.
+iCloud Sync: your pins, folders and snippets on all your Macs, off until you turn it on.
+Mahmut Pro unlocks all of the new tools with one purchase, and everything you already use stays as it is.
+Edit a text item before you paste it with Shift-Command-E.
+Choose apps whose copies are never recorded.
+Narrow a search by app or type, like from:notes or type:image.
+Get your latest copy, search your history or use a snippet from Shortcuts and Siri.
+The welcome guide picks up where you left off and notices each permission as you turn it on.
+Shortcuts now work with more keyboard layouts.
+Many fixes for searching, folders, sensitive items, dragging and window focus.

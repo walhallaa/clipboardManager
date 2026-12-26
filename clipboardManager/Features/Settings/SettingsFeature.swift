@@ -30,7 +30,16 @@ struct SettingsFeature {
         @Shared(.toggleShortcut) var toggleShortcut
         @Shared(.availableUpdate) var availableUpdate
         @Shared(.skippedUpdateVersion) var skippedUpdateVersion
+        @Shared(.isPro) var isPro
+        @Shared(.snippets) var snippets
+        @Shared(.ignoredApps) var ignoredApps
+        @Shared(.syncEnabled) var syncEnabled
+        @Shared(.syncHistory) var syncHistory
+        @Shared(.syncStatus) var syncStatus
 
+        /// The snippet being written; new ones aren't in the list until saved.
+        var editingSnippet: Snippet?
+        var cloudMessage: String?
         var section: Section? = .general
         var launchAtLogin = false
         var launchAtLoginError: String?
@@ -55,8 +64,11 @@ struct SettingsFeature {
             case capture = "Capture"
             case privacy = "Privacy"
             case dragAndPaste = "Drag & Paste"
+            case snippets = "Snippets"
+            case sync = "iCloud Sync"
             case accessibility = "Accessibility"
             case shortcuts = "Shortcuts"
+            case pro = "Mahmut Pro"
             case about = "About"
 
             var id: String { rawValue }
@@ -66,8 +78,11 @@ struct SettingsFeature {
                 case .capture: "doc.on.clipboard"
                 case .privacy: "lock.shield"
                 case .dragAndPaste: "hand.draw"
+                case .snippets: "text.quote"
+                case .sync: "icloud"
                 case .accessibility: "accessibility"
                 case .shortcuts: "keyboard"
+                case .pro: "sparkles"
                 case .about: "info.circle"
                 }
             }
@@ -97,12 +112,25 @@ struct SettingsFeature {
         case updateCheckFinished(AppStoreListing?, failure: String?)
         case openUpdate
         case skipUpdate
+        case newSnippetTapped
+        case snippetTapped(Snippet)
+        case snippetSaved(Snippet)
+        case snippetDeleted(UUID)
+        case ignoreAppTapped
+        case appIgnored(IgnoredApp)
+        case stopIgnoring(IgnoredApp)
+        case syncToggled(Bool)
+        case syncNowTapped
+        case removeFromCloudTapped
+        case removedFromCloud(failure: String?)
+        case showPro(ProFeature?)
         case delegate(Delegate)
 
         enum Delegate: Equatable {
             case clearHistory
             case showOnboarding
             case shortcutRecording(Bool)
+            case showPaywall(ProFeature?)
         }
     }
 
@@ -113,6 +141,7 @@ struct SettingsFeature {
     @Dependency(\.clipboardStore) var clipboardStore
     @Dependency(\.workspace) var workspace
     @Dependency(\.updates) var updates
+    @Dependency(\.sync) var sync
     @Dependency(\.continuousClock) var clock
 
     var body: some ReducerOf<Self> {
@@ -123,7 +152,10 @@ struct SettingsFeature {
                 return .none
 
             case let .windowVisibilityChanged(visible):
-                guard visible else { return .cancel(id: CancelID.statusPolling) }
+                guard visible else {
+                    // The global shortcut is off while a new one is recorded: never leave it so.
+                    return .merge(.cancel(id: CancelID.statusPolling), .send(.shortcutRecordingChanged(false)))
+                }
                 return .run { send in
                     await send(.refresh)
                     // Accessibility can be granted in System Settings while this window is open.
@@ -251,6 +283,78 @@ struct SettingsFeature {
                 state.$availableUpdate.withLock { $0 = nil }
                 state.updateCheck = .idle
                 return .none
+
+            // MARK: Snippets
+
+            case .newSnippetTapped:
+                guard state.isPro || state.snippets.count < ProLimits.snippets else { return .send(.showPro(.snippets)) }
+                state.editingSnippet = Snippet(title: "", body: "")
+                return .none
+
+            case let .snippetTapped(snippet):
+                state.editingSnippet = snippet
+                return .none
+
+            case var .snippetSaved(snippet):
+                state.editingSnippet = nil
+                snippet.updatedAt = Date()
+                let saved = snippet
+                state.$snippets.withLock { _ = $0.updateOrAppend(saved) }
+                return .none
+
+            case let .snippetDeleted(id):
+                state.editingSnippet = nil
+                state.$snippets.withLock { _ = $0.remove(id: id) }
+                return .none
+
+            // MARK: Ignored apps
+
+            case .ignoreAppTapped:
+                return .run { send in
+                    if let app = await workspace.chooseApp() { await send(.appIgnored(app), animation: .smooth) }
+                }
+
+            case let .appIgnored(app):
+                state.$ignoredApps.withLock { _ = $0.updateOrAppend(app) }
+                return .none
+
+            case let .stopIgnoring(app):
+                state.$ignoredApps.withLock { _ = $0.remove(id: app.id) }
+                return .none
+
+            // MARK: iCloud
+
+            case let .syncToggled(enabled):
+                guard state.isPro || !enabled else { return .send(.showPro(.sync)) }
+                state.cloudMessage = nil
+                state.$syncEnabled.withLock { $0 = enabled }
+                return .none
+
+            case .syncNowTapped:
+                return .run { _ in await sync.syncNow() }
+
+            case .removeFromCloudTapped:
+                return .run { send in
+                    guard await workspace.confirm(
+                        "Remove Mahmut's data from iCloud?",
+                        "The copy in iCloud is deleted and syncing stops on all your Macs. Each Mac keeps what it has now.",
+                        "Remove from iCloud"
+                    ) else { return }
+                    do {
+                        try await sync.eraseCloud()
+                        await send(.removedFromCloud(failure: nil), animation: .smooth)
+                    } catch {
+                        await send(.removedFromCloud(failure: error.localizedDescription), animation: .smooth)
+                    }
+                }
+
+            case let .removedFromCloud(failure):
+                state.$syncEnabled.withLock { $0 = false }
+                state.cloudMessage = failure.map { "Couldn't remove it: \($0)" } ?? "Removed from iCloud. This Mac still has everything."
+                return .none
+
+            case let .showPro(feature):
+                return .send(.delegate(.showPaywall(feature)))
 
             case .delegate:
                 return .none

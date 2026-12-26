@@ -144,6 +144,93 @@ struct MarketingScenes {
 
     /// Every content type with the preview open, plus the bare panel — for
     /// reviewing layout without driving the real app. Fictional data only.
+    private static let sampleSnippets: IdentifiedArrayOf<Snippet> = [
+        Snippet(title: "Reply to a customer", body: "Hi {ask:Name},\n\nThanks for writing. I'll look into it and get back to you by {date+7}.\n\nBest,\nAlex"),
+        Snippet(title: "Meeting link", body: "https://example.com/meet/alex"),
+        Snippet(title: "Standup", body: "Yesterday:\nToday, {date}:\nBlocked by:"),
+    ]
+
+    /// Everything that floats over the strip, plus the paste queue's card.
+    private func overlayReview() -> [(String, CGSize, AnyView)] {
+        let size = CGSize(width: 1200, height: 420)
+        var states: [(String, HistoryFeature.State)] = []
+        func add(_ name: String, _ change: (inout HistoryFeature.State) -> Void) {
+            var state = baseState(items: items)
+            state.$snippets.withLock { $0 = Self.sampleSnippets }
+            change(&state)
+            states.append((name, state))
+        }
+        add("over-snippets") { $0.openPalette(.snippets) }
+        add("over-writing-menu") { $0.openPalette(.writing) }
+        add("over-transforms") { $0.openPalette(.transforms); $0.paletteSelection = 8 }
+        add("over-commands") { $0.openPalette(.commands) }
+        add("over-editor") { $0.editor = .init(itemID: items[0].id, text: "Ship the Liquid Glass panel by Oct 14, then polish the onboarding.\n\nOpen questions:\n- Who tests on Intel Macs?") }
+        add("over-writing-result") {
+            $0.writing = .init(tool: .professional, itemID: items[0].id, text: "Thank you for your patience. The updated plan will be ready on Thursday, and I will share it with the team as soon as it is complete.", phase: .done)
+        }
+        add("over-fill") {
+            let snippet = Self.sampleSnippets[0]
+            $0.snippetFill = .init(snippet: snippet, questions: ["Name"])
+            $0.dialog = .fillSnippet(question: "Name", step: 0, count: 1)
+        }
+        var stills = states.map { name, state -> (String, CGSize, AnyView) in
+            ("panel-" + name, size, AnyView(ZStack {
+                MarketingWallpaper(style: .aurora)
+                panel(state, width: size.width, height: PanelMetrics.height).environment(\.marketingRender, false)
+            }.frame(width: size.width, height: size.height)))
+        }
+        func queue(_ name: String, _ change: (inout PasteQueueFeature.State) -> Void) {
+            var state = PasteQueueFeature.State()
+            state.isActive = true
+            for (title, symbol) in [("Alex Morgan", "text.alignleft"), ("alex@example.com", "envelope"), ("1 Infinite Loop, Cupertino", "mappin")] {
+                state.entries.append(.init(id: UUID(), itemID: UUID(), title: title, symbol: symbol))
+            }
+            change(&state)
+            let store = Store(initialState: state) { EmptyReducer<PasteQueueFeature.State, PasteQueueFeature.Action>() }
+            stills.append((name, CGSize(width: 520, height: 200), AnyView(
+                QueueHUDView(store: store)
+                    .frame(width: 520, height: 200, alignment: .top)
+                    .background { MarketingWallpaper(style: .aurora) }
+            )))
+        }
+        queue("queue-running") { $0.index = 1 }
+        queue("queue-limit") { $0.leftOut = 4 }
+        queue("queue-no-access") { $0.followsPastes = false }
+        queue("queue-collecting") { $0.entries = []; $0.isCollecting = true }
+        queue("queue-done") { $0.index = 3; $0.isFinished = true }
+        return stills
+    }
+
+    /// Whole windows, drawn with their real controls.
+    func windowReview() -> [(String, CGSize, AnyView)] {
+        var result = overlayReview()
+        func paywall(_ name: String, _ change: (inout PaywallFeature.State) -> Void) {
+            var state = PaywallFeature.State()
+            state.price = "$14.99"
+            change(&state)
+            result.append((name, PaywallView.size, AnyView(PaywallView(store: Store(initialState: state) { EmptyReducer<PaywallFeature.State, PaywallFeature.Action>() }))))
+        }
+        paywall("paywall") { $0.highlighted = .queue }
+        paywall("paywall-error") { $0.price = nil; $0.message = .init(text: PurchasesError.unavailable.localizedDescription, isError: true) }
+        for step in OnboardingFeature.State.Step.allCases {
+            var state = OnboardingFeature.State()
+            state.step = step
+            state.visitedFileAccess = true
+            result.append(("onboarding-\(step)", CGSize(width: 600, height: 520), AnyView(OnboardingView(store: Store(initialState: state) { EmptyReducer<OnboardingFeature.State, OnboardingFeature.Action>() }))))
+        }
+        for section in [SettingsFeature.State.Section.snippets, .sync, .pro, .privacy, .shortcuts] {
+            var state = SettingsFeature.State()
+            state.section = section
+            state.$snippets.withLock { $0 = Self.sampleSnippets }
+            state.$ignoredApps.withLock { $0 = [IgnoredApp(bundleID: "com.apple.Safari", name: "Safari")] }
+            result.append(("settings-\(section)", CGSize(width: 800, height: 620), AnyView(SettingsView(store: Store(initialState: state) { EmptyReducer<SettingsFeature.State, SettingsFeature.Action>() }))))
+        }
+        result.append(("snippet-editor", CGSize(width: 540, height: 480), AnyView(
+            SnippetEditorView(snippet: Self.sampleSnippets[0], isNew: true, onSave: { _ in }, onDelete: {})
+        )))
+        return result
+    }
+
     func designReview() -> [MarketingRenderer.Still] {
         let size = Self.stillSize
         let width = panelWidth(for: size)

@@ -56,6 +56,19 @@ enum KeyCommand: Equatable, Sendable {
     case merge
     /// ⇧⌘M: save each item of the selected group on its own.
     case split
+    /// ⌘J: line the selection up in the paste queue.
+    case queue
+    /// Start a queue that fills up as things are copied.
+    case collect
+    /// ⌘B: pick a snippet to paste.
+    case snippets
+    /// ⇧⌘B: keep the selected text as a snippet.
+    case saveSnippet
+    /// ⌘I: rewrite the selected text on device.
+    case writingTools
+    case transforms
+    /// ⇧⌘E: change the selected text.
+    case edit
 
     enum Move: Equatable, Sendable { case previous, next }
 }

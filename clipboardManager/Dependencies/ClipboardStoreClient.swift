@@ -7,10 +7,12 @@ import ComposableArchitecture
 import Foundation
 
 struct ClipboardStoreClient: Sendable {
-    var prepare: @Sendable () async throws -> Void
+    var prepare: @Sendable () async throws -> URL?
     var load: @Sendable (ItemQuery) async throws -> [ClipboardItem]
     var ingest: @Sendable (PasteboardSnapshot, IngestOptions) async throws -> IngestResult
+    var item: @Sendable (UUID) async throws -> ClipboardItem?
     var payload: @Sendable (UUID) async throws -> ClipboardPayload?
+    var updateText: @Sendable (UUID, String) async throws -> ClipboardItem?
     var generateFileThumbnail: @Sendable (UUID) async throws -> ClipboardItem?
     var setLinkMetadata: @Sendable (LinkMetadata, UUID) async throws -> ClipboardItem?
     var setRecognizedText: @Sendable (String, UUID) async throws -> ClipboardItem?
@@ -39,7 +41,9 @@ struct ClipboardStoreClient: Sendable {
             prepare: { try await store.prepare() },
             load: { try await store.load($0) },
             ingest: { try await store.ingest($0, options: $1) },
+            item: { try await store.item(id: $0) },
             payload: { try await store.payload(for: $0) },
+            updateText: { try await store.updateText(id: $0, $1) },
             generateFileThumbnail: { try await store.generateFileThumbnail(for: $0) },
             setLinkMetadata: { try await store.setLinkMetadata($0, for: $1) },
             setRecognizedText: { try await store.setRecognizedText($0, for: $1) },
@@ -64,9 +68,7 @@ struct ClipboardStoreClient: Sendable {
 }
 
 extension ClipboardStoreClient: DependencyKey {
-    static let liveValue = ClipboardStoreClient.live(
-        store: ClipboardStore(persistence: PersistenceController(), blobs: BlobStore())
-    )
+    static let liveValue = ClipboardStoreClient.live(store: .shared)
 
     static let previewValue = ClipboardStoreClient.live(
         store: ClipboardStore(

@@ -36,6 +36,8 @@ struct ItemCardView: View {
         var pasteMarked: @MainActor () -> Void = {}
         var deleteMarked: @MainActor () -> Void = {}
         var split: @MainActor () -> Void = {}
+        /// Runs a palette command on this card.
+        var run: @MainActor (PaletteCommand.Kind) -> Void = { _ in }
         var payload: @Sendable () async -> ClipboardPayload?
         var thumbnailURL: URL?
         var iconURL: URL?
@@ -258,7 +260,7 @@ struct ItemCardView: View {
         HStack(spacing: 6) {
             AppIconView(source: item.source)
                 .frame(width: 16, height: 16)
-            (Text(item.source.name) + Text(" · ") + Text(item.timestamp, format: .relative(presentation: .numeric, unitsStyle: .narrow)))
+            Text(verbatim: "\(item.source.name) · \(item.timestamp.shortAge)")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -384,12 +386,21 @@ struct ItemCardView: View {
                 title: "Paste As\t⌘T",
                 symbol: "text.badge.checkmark",
                 entries: [.item(title: "Plain Text\t⇧↩", symbol: "textformat", action: actions.pastePlain), .separator]
-                    + TextTransform.allCases.map { transform in
+                    + TextTransform.basic.map { transform in
                         .item(title: transform.title, symbol: transform.symbol) { actions.pasteTransformed(transform) }
                     }
+                    + [.separator, .submenu(title: "More", symbol: "ellipsis.circle", entries: TextTransform.pro.map { transform in
+                        .item(title: transform.title, symbol: transform.symbol) { actions.pasteTransformed(transform) }
+                    })]
             ))
         }
+        if item.canUseWritingTools {
+            entries.append(.submenu(title: "Writing Tools\t⌘I", symbol: "wand.and.sparkles", entries: WritingTool.allCases.map { tool in
+                .item(title: tool.title, symbol: tool.symbol) { actions.run(.writing(tool)) }
+            }))
+        }
         entries.append(.item(title: "Copy Without Pasting\t⌘C", symbol: "doc.on.doc", action: actions.copyOnly))
+        entries.append(.item(title: "Add to Paste Queue\t⌘J", symbol: "list.number") { actions.run(.key(.queue)) })
         if item.kind == .color {
             entries.append(.submenu(
                 title: "Copy As",
@@ -420,6 +431,12 @@ struct ItemCardView: View {
             }
             entries.append(.separator)
         }
+        if !item.isSensitive, [.text, .url, .color].contains(item.kind) {
+            entries.append(.item(title: "Edit Text…\t⇧⌘E", symbol: "pencil.line") { actions.run(.key(.edit)) })
+        }
+        if !item.isSensitive, item.kind == .text || item.kind == .url {
+            entries.append(.item(title: "Save as Snippet…\t⇧⌘B", symbol: "text.badge.plus") { actions.run(.key(.saveSnippet)) })
+        }
         if item.kind == .text {
             entries.append(.item(
                 title: item.isSensitive ? "Not Sensitive\t⌘L" : "Mark as Sensitive\t⌘L",
@@ -449,6 +466,9 @@ struct ItemCardView: View {
         if item.isSensitive {
             entries.append(.item(title: "Sensitive Content Settings…", symbol: "lock.shield", action: actions.openPrivacySettings))
             entries.append(.separator)
+        }
+        if item.source.bundleID != nil {
+            entries.append(.item(title: "Ignore Copies from \(item.source.name)", symbol: "nosign") { actions.run(.ignoreApp(item.source)) })
         }
         entries.append(.item(title: "Delete\t⌫", symbol: "trash", isDestructive: true, action: actions.delete))
         return entries

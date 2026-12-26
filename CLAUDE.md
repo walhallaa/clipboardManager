@@ -29,12 +29,26 @@ App Store review refuses a version without them, so every release needs fresh te
 - Rules enforced by `release_notes.py check` (also run in CI before submission):
   - No en or em dashes. Use colons, commas, full stops or "to".
   - No command key glyph (App Store Connect rejects it). Write "Command-K".
-  - Never the word "free". The app is not marketed as free, and future paid features are never mentioned.
+  - Never the word "free". The app is not marketed as free, and paid features that haven't shipped are never mentioned. Mahmut Pro (one purchase) exists and can be.
   - No TODO left in, 4000 characters at most.
 
 ## Store copy everywhere
 
 The same rules apply to the README, screenshots captions and any App Store text: no en or em dashes, never call the app free, never hint at future paid features.
+
+## Mahmut Pro
+
+- One non-consumable, `com.walhallaa.clipboardManager.pro`, through RevenueCat: entitlement `pro`, offering `pro`, lifetime package. The project's default offering is an old subscription, so always ask for `pro` by name.
+- Limits live in `ProLimits`. Everything that shipped before 4.0 stays outside Pro.
+
+## iCloud Sync
+
+- `Sync/` uses CKSyncEngine with the private database of `iCloud.com.walhallaa.clipboardManager`. Off by default. Sensitive items never sync, and a record that disappears never deletes a local item: only a `deletedAt` mark does.
+- New record fields must be deployed from Development to Production in the CloudKit console before release. Fields can't be removed afterwards.
+
+## Checks (DEBUG builds)
+
+- `MAHMUT_SELF_TEST=1`: logic and stores, any build. `MAHMUT_SYNC_TEST=1`: two simulated Macs against real iCloud, signed build. `MAHMUT_STORE_TEST=1`: the real App Store price, signed build. None touch the real history.
 
 ## Architecture
 

@@ -22,7 +22,8 @@ enum FileBookmark {
         var isStale = false
         guard let url = try? URL(
             resolvingBookmarkData: data,
-            options: [.withSecurityScope, .withoutUI],
+            // Never mount a server or drive just to draw a card.
+            options: [.withSecurityScope, .withoutUI, .withoutMounting],
             relativeTo: nil,
             bookmarkDataIsStale: &isStale
         ) else { return nil }
@@ -47,5 +48,27 @@ enum FileBookmark {
         withAccess(bookmark: bookmark, fallbackURL: fallbackURL) { url in
             (try? url.checkResourceIsReachable()) ?? false
         } ?? false
+    }
+}
+
+extension URL {
+    /// A URL resolved from a bookmark opens only while its scope is; any other is unaffected.
+    func withScopedAccess<T>(_ body: (URL) throws -> T) rethrows -> T {
+        let granted = startAccessingSecurityScopedResource()
+        defer { if granted { stopAccessingSecurityScopedResource() } }
+        return try body(self)
+    }
+}
+
+/// Keeps the files last put on the pasteboard or dragged readable, so the app
+/// that receives them can open them. The next copy or drag lets go of these.
+@MainActor
+final class HeldFiles {
+    static let shared = HeldFiles()
+    private var urls: [URL] = []
+
+    func hold(_ payload: ClipboardPayload) {
+        urls.forEach { $0.stopAccessingSecurityScopedResource() }
+        urls = ([payload] + payload.members).compactMap(\.fileURL).filter { $0.startAccessingSecurityScopedResource() }
     }
 }

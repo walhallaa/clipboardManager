@@ -12,6 +12,7 @@
 import AppKit
 import ComposableArchitecture
 import ImageIO
+import StoreKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -51,7 +52,63 @@ enum MarketingRenderer {
     /// Design-review stills only, into `directory` (MAHMUT_RENDER_DESIGN=1).
     static func renderDesignReview(to directory: URL) {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        for still in MarketingScenes().designReview() { _ = write(still, to: directory) }
+        // MAHMUT_RENDER_ONLY picks one half: "stills" or "windows".
+        let only = ProcessInfo.processInfo.environment["MAHMUT_RENDER_ONLY"]
+        if only != "windows" { for still in MarketingScenes().designReview() { _ = write(still, to: directory) } }
+        guard only != "stills" else { return }
+        for (name, size, view) in MarketingScenes().windowReview() {
+            snapshot(name, size: size, view, dark: true, to: directory)
+            // Light mode for real windows; the panel sits on a wallpaper either way.
+            if !name.hasPrefix("panel"), !name.hasPrefix("queue") { snapshot(name, size: size, view, dark: false, to: directory) }
+        }
+    }
+
+    /// The paywall with the price the App Store really returns, as the active window
+    /// (MAHMUT_STORE_TEST=1 on a signed build). Doubles as the App Review screenshot.
+    static func renderStorePaywall(to directory: URL) async -> Bool {
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let found = try? await StoreKit.Product.products(for: ["com.walhallaa.clipboardManager.pro"])
+        print("     StoreKit returns: \(found.map { $0.map { "\($0.id) \($0.displayPrice)" }.joined() } ?? "an error")")
+        let price: String
+        do { price = try await PurchasesClient.liveValue.price() } catch {
+            print("FAIL price: \(error)")
+            return false
+        }
+        print("ok   price from the App Store: \(price)")
+        var pro: Bool?
+        for await value in PurchasesClient.liveValue.entitlement() { pro = value; break }
+        print("ok   entitlement answers: \(pro.map(String.init) ?? "nothing")")
+        let store = Store(initialState: PaywallFeature.State(price: price)) { PaywallFeature() } withDependencies: { $0.purchases = .previewValue }
+        NSApp.setActivationPolicy(.regular)
+        snapshot("paywall-live", size: CGSize(width: 640, height: 640), AnyView(PaywallView(store: store)), dark: true, active: true, to: directory)
+        return true
+    }
+
+    /// Real windows, captured as the window server draws them: glass, lists and
+    /// controls included. They open behind everything else, and only this app's
+    /// own windows are read, which needs no permission.
+    private static func snapshot(_ name: String, size: CGSize, _ view: AnyView, dark: Bool, active: Bool = false, to directory: URL) {
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        window.contentViewController = NSHostingController(rootView: view)
+        window.setFrameOrigin(CGPoint(x: 40, y: 60))
+        if active {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            window.orderBack(nil)
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(1.1))
+        typealias Capture = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+        if let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage"),
+           let image = unsafeBitCast(symbol, to: Capture.self)(.null, 1 << 3, UInt32(window.windowNumber), 1 << 0)?.takeRetainedValue(),
+           let data = ImageCoding.encodePNG(image) {
+            try? data.write(to: directory.appending(path: "window-\(name)-\(dark ? "dark" : "light").png"))
+        }
+        window.orderOut(nil)
     }
 
     private static func write(_ still: Still, to directory: URL) -> Bool {

@@ -281,26 +281,62 @@ enum Calculator {
     /// optimised app build that method reference rejected every character.
     private static let allowed: Set<Character> = Set("0123456789.,+-*/×÷x^%() \t")
 
-    static func evaluate(_ text: String) -> String? {
+    static func evaluate(_ text: String, decimalSeparator: String = Locale.current.decimalSeparator ?? ".") -> String? {
         guard text.count <= 120,
               text.allSatisfy({ allowed.contains($0) }),
               text.contains(where: \.isNumber),
               // Dates and version-like strings are not sums.
-              text.range(of: #"^\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}$"#, options: .regularExpression) == nil
+              text.range(of: #"^\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}$"#, options: .regularExpression) == nil,
+              // Nor are phone numbers, ISBNs, ranges and IDs: "555-123-4567", "+1 (800) 555-0199".
+              // Digits joined by dashes count only with spaces ("10 - 3").
+              text.range(of: #"^\s*\+?[\d()]+([ ]?[\d()]+)*(-\d+)+\s*$"#, options: .regularExpression) == nil,
+              // "555 1234" is two numbers, not one.
+              text.range(of: #"\d\s+\d"#, options: .regularExpression) == nil
         else { return nil }
-        var expression = text.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "\t", with: "")
-        // 7,5 is a decimal in most of the world; 1,000.5 has a thousands comma.
-        expression = expression.contains(".") ? expression.replacingOccurrences(of: ",", with: "") : expression.replacingOccurrences(of: ",", with: ".")
+        let compact = text.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "\t", with: "")
+        guard var expression = plainNumbers(in: compact, decimalSeparator: decimalSeparator) else { return nil }
         expression = expression.replacingOccurrences(of: "×", with: "*").replacingOccurrences(of: "x", with: "*").replacingOccurrences(of: "÷", with: "/")
         // Needs a real operator between operands, not just a sign: "-5" is a number.
         guard expression.dropFirst().contains(where: { "+-*/^%".contains($0) }) else { return nil }
-        // "3-4" and "12-34" are ranges or IDs; a minus counts only with spaces ("10 - 3")
-        // or alongside another operator.
-        if text.range(of: #"^\d+-\d+$"#, options: .regularExpression) != nil { return nil }
 
         var parser = Parser(Array(expression))
         guard let value = parser.parseExpression(), parser.isAtEnd, value.isFinite else { return nil }
         return format(value)
+    }
+
+    /// Rewrites every number as 1234.5. Nil when one could be read two ways: no
+    /// answer is better than a wrong one.
+    private static func plainNumbers(in text: String, decimalSeparator: String) -> String? {
+        var result = "", number = ""
+        func flush() -> Bool {
+            guard !number.isEmpty else { return true }
+            guard let plain = plainNumber(number, decimalSeparator: decimalSeparator) else { return false }
+            result += plain
+            number = ""
+            return true
+        }
+        for character in text {
+            if character.isNumber || character == "." || character == "," { number.append(character); continue }
+            guard flush() else { return nil }
+            result.append(character)
+        }
+        return flush() ? result : nil
+    }
+
+    private static func plainNumber(_ text: String, decimalSeparator: String) -> String? {
+        func matches(_ pattern: String) -> Bool { text.range(of: "^" + pattern + "$", options: .regularExpression) != nil }
+        let noCommas = text.replacingOccurrences(of: ",", with: ""), noDots = text.replacingOccurrences(of: ".", with: "")
+        if matches(#"\d+"#) { return text }
+        // Both marks: the last one is the decimal.
+        if matches(#"\d{1,3}(,\d{3})+\.\d+"#) { return noCommas }
+        if matches(#"\d{1,3}(\.\d{3})+,\d+"#) { return noDots.replacingOccurrences(of: ",", with: ".") }
+        if matches(#"\d{1,3}(,\d{3}){2,}"#) { return noCommas }
+        if matches(#"\d{1,3}(\.\d{3}){2,}"#) { return noDots }
+        // One mark before exactly three digits: thousands, or a decimal written the other way.
+        if matches(#"[1-9]\d{0,2},\d{3}"#) { return decimalSeparator == "," ? nil : noCommas }
+        if matches(#"[1-9]\d{0,2}\.\d{3}"#) { return decimalSeparator == "," ? nil : text }
+        if matches(#"\d*[.,]\d+"#) { return text.replacingOccurrences(of: ",", with: ".") }
+        return nil
     }
 
     private static func format(_ value: Double) -> String {

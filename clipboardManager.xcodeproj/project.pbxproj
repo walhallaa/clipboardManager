@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		5434D12229C1CB60009DF037 /* HotKey in Frameworks */ = {isa = PBXBuildFile; productRef = 5434D12129C1CB60009DF037 /* HotKey */; };
 		54A1B2C32E5F000100000012 /* ComposableArchitecture in Frameworks */ = {isa = PBXBuildFile; productRef = 54A1B2C32E5F000100000011 /* ComposableArchitecture */; };
+		54A1B2C32E5F000100000032 /* RevenueCat in Frameworks */ = {isa = PBXBuildFile; productRef = 54A1B2C32E5F000100000031 /* RevenueCat */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -43,6 +44,7 @@
 			files = (
 				54A1B2C32E5F000100000012 /* ComposableArchitecture in Frameworks */,
 				5434D12229C1CB60009DF037 /* HotKey in Frameworks */,
+				54A1B2C32E5F000100000032 /* RevenueCat in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -87,6 +89,7 @@
 			packageProductDependencies = (
 				5434D12129C1CB60009DF037 /* HotKey */,
 				54A1B2C32E5F000100000011 /* ComposableArchitecture */,
+				54A1B2C32E5F000100000031 /* RevenueCat */,
 			);
 			productName = clipboardManager;
 			productReference = 5434D10929C1C433009DF037 /* Mahmut Clipboard.app */;
@@ -118,6 +121,7 @@
 			packageReferences = (
 				5434D12029C1CB60009DF037 /* XCRemoteSwiftPackageReference "HotKey" */,
 				54A1B2C32E5F000100000010 /* XCRemoteSwiftPackageReference "swift-composable-architecture" */,
+				54A1B2C32E5F000100000030 /* XCRemoteSwiftPackageReference "purchases-ios-spm" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 5434D10A29C1C433009DF037 /* Products */;
@@ -387,6 +391,14 @@
 				minimumVersion = 1.26.2;
 			};
 		};
+		54A1B2C32E5F000100000030 /* XCRemoteSwiftPackageReference "purchases-ios-spm" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/RevenueCat/purchases-ios-spm.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 5.0.0;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -399,6 +411,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 54A1B2C32E5F000100000010 /* XCRemoteSwiftPackageReference "swift-composable-architecture" */;
 			productName = ComposableArchitecture;
+		};
+		54A1B2C32E5F000100000031 /* RevenueCat */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 54A1B2C32E5F000100000030 /* XCRemoteSwiftPackageReference "purchases-ios-spm" */;
+			productName = RevenueCat;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};
