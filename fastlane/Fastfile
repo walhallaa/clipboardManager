@@ -13,8 +13,8 @@ lane :submit_for_review do |options|
     skip_binary_upload: true,
     skip_metadata: true,
     skip_screenshots: true,
-    # Apple approving the version must not release it; you press Release yourself.
-    automatic_release: false,
+    # The version goes live by itself as soon as Apple approves it.
+    automatic_release: true,
     submit_for_review: true,
     # Precheck can't finish with an API key (it needs an Apple ID login), so it only adds noise.
     run_precheck_before_submit: false,
