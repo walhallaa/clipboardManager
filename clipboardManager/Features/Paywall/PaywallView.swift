@@ -189,7 +189,7 @@ struct PaywallView: View {
                         .disabled(store.work != nil)
                 }
                 Link("Terms of Use", destination: URL(string: "https://www.apple.com/legal/internet-services/itunes/dev/stdeula/")!)
-                Link("Privacy Policy", destination: URL(string: "https://muratcankoc.wixsite.com/ammckproductions/mahmut-clipboard-policy")!)
+                Link("Privacy Policy", destination: URL(string: "https://walhallaa.com/mahmut-clipboard-privacy-terms")!)
             }
             .buttonStyle(.link)
             .font(.caption)
